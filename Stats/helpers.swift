@@ -129,7 +129,8 @@ extension AppDelegate {
             completion(NSBackgroundActivityScheduler.Result.finished)
         }
         
-        if let updateInterval = AppUpdateInterval(rawValue: Store.shared.string(key: "update-interval", defaultValue: AppUpdateInterval.silent.rawValue)) {
+        if Updater.hasDeveloperTeamID,
+           let updateInterval = AppUpdateInterval(rawValue: Store.shared.string(key: "update-interval", defaultValue: AppUpdateInterval.silent.rawValue)) {
             self.updateActivity.invalidate()
             self.updateActivity.repeats = true
             
@@ -156,7 +157,21 @@ extension AppDelegate {
     }
     
     internal func setup(completion: @escaping () -> Void) {
-        if Store.shared.exist(key: "setupProcess") || Store.shared.exist(key: "runAtLoginInitialized") {
+        let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Stats", isDirectory: true)
+        let setupMarker = supportDir?.appendingPathComponent(".setup_completed")
+        let hasPrefsFlag = Store.shared.exist(key: "setupProcess") || Store.shared.exist(key: "runAtLoginInitialized")
+        let hasSupportMarker = setupMarker.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        let needsBackupRestore = AppUsageStore.shared.needsCompulsorySetupRestore()
+        let hasExistingData = !AppUsageStore.shared.isStoreEmpty
+        
+        // Only skip Setup if prefs exist AND (marker exists OR DB has data) AND no post-uninstall backup restore is pending.
+        // This ensures Setup + Compulsory Restore still launches after uninstall even when macOS cfprefsd caches UserDefaults.
+        if hasPrefsFlag && (hasSupportMarker || hasExistingData) && !needsBackupRestore {
+            if let marker = setupMarker, !hasSupportMarker {
+                try? FileManager.default.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: nil)
+                FileManager.default.createFile(atPath: marker.path, contents: Data())
+            }
             completion()
             return
         }
@@ -164,15 +179,22 @@ extension AppDelegate {
         debug("showing the setup window")
         
         let window = self.ensureSetupWindow()
-        window.show()
         window.finishHandler = {
+            Store.shared.set(key: "setupProcess", value: true)
+            if let marker = setupMarker {
+                try? FileManager.default.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: nil)
+                FileManager.default.createFile(atPath: marker.path, contents: Data())
+            }
             debug("setup is finished, starting the app")
             completion()
         }
-        Store.shared.set(key: "setupProcess", value: true)
+        window.show()
     }
     
     internal func checkForNewVersion(silent: Bool = false) {
+        if silent && !Updater.hasDeveloperTeamID {
+            return
+        }
         updater.check { result, error in
             if error != nil {
                 debug("error updater.check(): \(error!.localizedDescription)")
@@ -400,5 +422,94 @@ extension AppDelegate {
               let method = class_getInstanceMethod(cls, selector) else { return }
         let block: @convention(block) (AnyObject) -> Bool = { _ in false }
         class_addMethod(cls, selector, imp_implementationWithBlock(block), method_getTypeEncoding(method))
+    }
+    
+    @objc internal func handleStatusBarOrderChange() {
+        self.scheduleStatusBarOrderReconcile()
+    }
+    
+    internal func scheduleStatusBarOrderReconcile(delays: [TimeInterval] = [0.15, 0.8]) {
+        self.statusBarReconcileWorkItems.forEach { $0.cancel() }
+        self.statusBarReconcileWorkItems.removeAll()
+        
+        for delay in delays {
+            let item = DispatchWorkItem { [weak self] in
+                self?.reconcileStatusBarOrderIfNeeded()
+            }
+            self.statusBarReconcileWorkItems.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+    
+    internal func reconcileStatusBarOrderIfNeeded() {
+        guard !self.pauseState,
+              !Store.shared.bool(key: "CombinedModules", defaultValue: true),
+              !Store.shared.bool(key: "keep_menubar_positions", defaultValue: false) else {
+            return
+        }
+        
+        struct StatusSlot {
+            let id: String
+            let frame: (x: CGFloat, maxX: CGFloat, width: CGFloat, screen: NSScreen?)?
+            let setVisible: (Bool) -> Void
+        }
+        
+        var slots: [StatusSlot] = []
+        for module in modules.filter({ $0.enabled }).sorted(by: { $0.combinedPosition < $1.combinedPosition }) {
+            if module.menuBar.oneView {
+                if module.menuBar.hasMenuBarItem {
+                    slots.append(StatusSlot(
+                        id: module.menuBar.statusBarID,
+                        frame: module.menuBar.menuBarItemFrame,
+                        setVisible: { module.menuBar.setupMenuBarItem($0) }
+                    ))
+                }
+            } else {
+                let widgets = module.menuBar.activeWidgets.sorted { $0.position < $1.position }
+                for w in widgets where w.hasMenuBarItem {
+                    slots.append(StatusSlot(
+                        id: w.statusBarID,
+                        frame: w.menuBarItemFrame,
+                        setVisible: { w.setMenuBarItem(state: $0) }
+                    ))
+                }
+            }
+        }
+        
+        let frames = slots.compactMap { $0.frame }
+        guard frames.count >= 2, frames.count == slots.count else { return }
+        
+        let screens = Set(frames.compactMap { $0.screen })
+        guard screens.count <= 1 else { return }
+        
+        let isOrdered = zip(frames, frames.dropFirst()).allSatisfy { $0.x < $1.x }
+        let hasSplitGap = zip(frames, frames.dropFirst()).contains { ($0.1.x - $0.0.maxX) > 20 }
+        let hasTightPreference: Bool = {
+            let prefs = slots.compactMap { UserDefaults.standard.object(forKey: "NSStatusItem Preferred Position \($0.id)") as? NSNumber }.map { $0.doubleValue }
+            guard prefs.count == slots.count else { return false }
+            return zip(zip(prefs, prefs.dropFirst()), frames).contains { pair, leftFrame in
+                (pair.0 - pair.1) < Double(leftFrame.width) + 12.0
+            }
+        }()
+        guard !isOrdered || hasSplitGap || hasTightPreference else { return }
+        
+        let screenMaxX = (screens.first ?? NSScreen.main)?.frame.maxX ?? (frames.map { $0.maxX }.max() ?? 1920)
+        let maxRightX = frames.map { $0.maxX }.max() ?? (screenMaxX - 360)
+        var offsetFromRight = max(360.0, Double(screenMaxX - maxRightX))
+        
+        var preferredOffsets: [(String, Double)] = []
+        for idx in slots.indices.reversed() {
+            preferredOffsets.append(("NSStatusItem Preferred Position \(slots[idx].id)", offsetFromRight))
+            if idx > 0 {
+                let nextLeftWidth = Double(max(44, frames[idx - 1].width))
+                offsetFromRight += max(64.0, nextLeftWidth + 28.0)
+            }
+        }
+        
+        slots.forEach { $0.setVisible(false) }
+        for (key, value) in preferredOffsets {
+            UserDefaults.standard.set(value, forKey: key)
+        }
+        slots.reversed().forEach { $0.setVisible(true) }
     }
 }

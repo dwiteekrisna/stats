@@ -60,9 +60,14 @@ internal class Preview: PreviewWrapper {
     
     private var processes: ProcessesView? = nil
     private var processesSection: PreferencesSection? = nil
+    private var appUsageView: NetworkMonitorView? = nil
+    private var appUsageSection: PreferencesSection? = nil
     
     private var numberOfProcesses: Int {
         Store.shared.int(key: "\(self.module.stringValue)_processes", defaultValue: 8)
+    }
+    private var appTrackingEnabled: Bool {
+        Store.shared.bool(key: "\(self.module.stringValue)_appTrackingEnabled", defaultValue: true)
     }
     
     private var downloadColorState: SColor = .secondBlue
@@ -88,9 +93,19 @@ internal class Preview: PreviewWrapper {
     private var speedUnit: String {
         networkSpeedUnit(from: Store.shared.string(key: "\(self.module.stringValue)_speedUnit", defaultValue: NetworkSpeedUnitAuto)).key
     }
+    private var rangeObserver: NSObjectProtocol?
     
     public init(_ module: ModuleType) {
         super.init(type: module)
+        self.rangeObserver = NotificationCenter.default.addObserver(forName: .appUsageRangeChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.appUsageUpdated()
+        }
+    }
+    
+    deinit {
+        if let observer = self.rangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
     
     public override func loadContent() {
@@ -110,6 +125,7 @@ internal class Preview: PreviewWrapper {
         self.addArrangedSubview(splitView)
         self.addArrangedSubview(PreferencesSection(title: localizedString("Address"), [self.addressesView()]))
         
+        self.addArrangedSubview(self.appUsagePreview())
         self.addArrangedSubview(self.topProcesses())
         
         if let value = self.latestUsage { self.renderUsage(value) }
@@ -152,6 +168,8 @@ internal class Preview: PreviewWrapper {
         self.dnsField = nil
         self.processes = nil
         self.processesSection = nil
+        self.appUsageView = nil
+        self.appUsageSection = nil
         self.initialized = false
         self.connectionInitialized = false
         self.initializedProcesses = false
@@ -292,6 +310,34 @@ internal class Preview: PreviewWrapper {
         return view
     }
     
+    private func appUsagePreview() -> NSView {
+        let view = NetworkMonitorView(embeddedInPreview: true)
+        self.appUsageView = view
+        
+        let section = PreferencesSection(title: localizedString("Network Monitor"), [view])
+        section.isHidden = !self.appTrackingEnabled
+        self.appUsageSection = section
+        
+        return section
+    }
+    
+    public func appUsageUpdated() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.contentLoaded else { return }
+            self.appUsageSection?.isHidden = !self.appTrackingEnabled
+            self.processesSection?.isHidden = self.appTrackingEnabled || self.numberOfProcesses == 0
+            if self.appTrackingEnabled {
+                let totals = AppUsageStore.shared.syncedTotalUsage(preferAppRange: true)
+                self.totalUploadField?.stringValue = Units(bytes: totals.upload).getReadableMemory()
+                self.totalDownloadField?.stringValue = Units(bytes: totals.download).getReadableMemory()
+                if self.window?.isVisible ?? false {
+                    self.appUsageView?.reloadData(preserveChartSelection: true, isLiveTick: true)
+                    self.appUsageView?.refreshColors()
+                }
+            }
+        }
+    }
+    
     private func topProcesses() -> NSView {
         let view = ProcessesView(
             values: [(localizedString("Downloading"), self.downloadColor), (localizedString("Uploading"), self.uploadColor)],
@@ -301,7 +347,7 @@ internal class Preview: PreviewWrapper {
         self.processes = view
         
         let section = PreferencesSection(title: localizedString("Top processes"), [view])
-        section.isHidden = self.numberOfProcesses == 0
+        section.isHidden = self.appTrackingEnabled || self.numberOfProcesses == 0
         self.processesSection = section
         
         return section
@@ -310,7 +356,7 @@ internal class Preview: PreviewWrapper {
     public func numberOfProcessesUpdated() {
         self.processes?.setLock(false)
         self.processes?.setNumberOfProcesses(self.numberOfProcesses)
-        self.processesSection?.isHidden = self.numberOfProcesses == 0
+        self.processesSection?.isHidden = self.appTrackingEnabled || self.numberOfProcesses == 0
         self.initializedProcesses = false
     }
     
@@ -365,8 +411,11 @@ internal class Preview: PreviewWrapper {
             self.uploadStateView?.setState(value.bandwidth.upload != 0)
             self.downloadStateView?.setState(value.bandwidth.download != 0)
             
-            self.totalUploadField?.stringValue = Units(bytes: value.total.upload).getReadableMemory()
-            self.totalDownloadField?.stringValue = Units(bytes: value.total.download).getReadableMemory()
+            let totals: (upload: Int64, download: Int64) = self.appTrackingEnabled
+                ? AppUsageStore.shared.syncedTotalUsage(preferAppRange: true)
+                : (upload: value.total.upload, download: value.total.download)
+            self.totalUploadField?.stringValue = Units(bytes: totals.upload).getReadableMemory()
+            self.totalDownloadField?.stringValue = Units(bytes: totals.download).getReadableMemory()
             
             self.statusField?.setStatus(value.status)
             

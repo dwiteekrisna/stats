@@ -90,8 +90,23 @@ open class Module {
     public let portal: Portal_p?
     
     public var name: String { self.config.name }
+    public var defaultCombinedPosition: Int {
+        switch self.moduleType {
+        case .remote: return 0
+        case .clock: return 1
+        case .bluetooth: return 2
+        case .battery: return 3
+        case .sensors: return 4
+        case .disk: return 5
+        case .RAM: return 6
+        case .GPU: return 7
+        case .CPU: return 8
+        case .network: return 9
+        default: return 0
+        }
+    }
     public var combinedPosition: Int {
-        get { Store.shared.int(key: "\(self.name)_position", defaultValue: 0) }
+        get { Store.shared.int(key: "\(self.name)_position", defaultValue: self.defaultCombinedPosition) }
         set { Store.shared.set(key: "\(self.name)_position", value: newValue) }
     }
     public var userDefaults: UserDefaults? = UserDefaults(suiteName: "\(Bundle.main.object(forInfoDictionaryKey: "TeamId") as! String).eu.exelban.Stats.widgets")

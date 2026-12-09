@@ -20,6 +20,10 @@ run_as_user() {
 echo "Uninstalling Stats..."
 
 run_as_user osascript -e 'quit app "Stats"' >/dev/null 2>&1 || true
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -x Stats >/dev/null 2>&1 || break
+    sleep 0.2
+done
 
 echo "Removing the launch agent..."
 if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
@@ -37,6 +41,9 @@ sudo rm -f "/Library/LaunchDaemons/$HELPER_LABEL.plist"
 sudo rm -f "/Library/PrivilegedHelperTools/$HELPER_LABEL"
 
 for app in "/Applications/Stats.app" "$HOME/Applications/Stats.app"; do
+    if [ -x "$app/Contents/MacOS/Stats" ]; then
+        run_as_user "$app/Contents/MacOS/Stats" --silent-backup >/dev/null 2>&1 || true
+    fi
     if [ -d "$app" ]; then
         echo "Removing $app..."
         sudo rm -rf "$app"

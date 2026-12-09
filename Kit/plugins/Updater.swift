@@ -298,19 +298,28 @@ public class Updater {
         guard SecCodeCopyStaticCode(selfCode, [], &selfStatic) == errSecSuccess, let selfStatic else {
             return "SecCodeCopyStaticCode failed"
         }
-        guard let selfTeam = self.teamID(for: selfStatic) else {
+        let plistTeam = Bundle.main.object(forInfoDictionaryKey: "TeamId") as? String
+        guard let expectedTeam = Self.teamID(for: selfStatic) ?? plistTeam else {
             return "could not read current team ID"
         }
-        guard let dmgTeam = self.teamID(for: code) else {
+        guard let dmgTeam = Self.teamID(for: code) else {
             return "could not read DMG team ID"
         }
-        if selfTeam != dmgTeam {
-            return "team ID mismatch: \(selfTeam) vs \(dmgTeam)"
+        if expectedTeam != dmgTeam {
+            return "team ID mismatch: \(expectedTeam) vs \(dmgTeam)"
         }
         return nil
     }
     
-    private func teamID(for code: SecStaticCode) -> String? {
+    public static var hasDeveloperTeamID: Bool {
+        var selfCode: SecCode?
+        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let selfCode else { return false }
+        var selfStatic: SecStaticCode?
+        guard SecCodeCopyStaticCode(selfCode, [], &selfStatic) == errSecSuccess, let selfStatic else { return false }
+        return Self.teamID(for: selfStatic) != nil
+    }
+    
+    private static func teamID(for code: SecStaticCode) -> String? {
         var info: CFDictionary?
         guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
               let dict = info as? [String: Any] else {

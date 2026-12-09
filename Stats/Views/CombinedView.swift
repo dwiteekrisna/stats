@@ -20,10 +20,10 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
     private let summary: CombinedSummaryWidget = CombinedSummaryWidget()
     
     private var status: Bool {
-        Store.shared.bool(key: "CombinedModules", defaultValue: false) && !Store.shared.bool(key: "pause", defaultValue: false)
+        Store.shared.bool(key: "CombinedModules", defaultValue: true) && !Store.shared.bool(key: "pause", defaultValue: false)
     }
     private var spacing: CGFloat {
-        CGFloat(Int(Store.shared.string(key: "CombinedModules_spacing", defaultValue: "")) ?? 0)
+        CGFloat(Int(Store.shared.string(key: "CombinedModules_spacing", defaultValue: "8")) ?? 8)
     }
     private var separator: Bool {
         Store.shared.bool(key: "CombinedModules_separator", defaultValue: false)
@@ -34,7 +34,7 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
     }
     
     private var combinedModulesPopup: Bool {
-        get { Store.shared.bool(key: "CombinedModules_popup", defaultValue: true) }
+        get { Store.shared.bool(key: "CombinedModules_popup", defaultValue: false) }
         set { Store.shared.set(key: "CombinedModules_popup", value: newValue) }
     }
     private var combinedModulesAlternateDetails: Bool {
@@ -92,9 +92,6 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
         guard self.menuBarItem == nil else { return }
         
         self.menuBarItem = NSStatusBar.system.statusItem(withLength: 0)
-        DispatchQueue.main.async(execute: {
-            self.menuBarItem?.autosaveName = "CombinedModules"
-        })
         self.menuBarItem?.button?.addSubview(self.view)
         self.menuBarItem?.button?.image = NSImage()
         self.menuBarItem?.button?.toolTip = localizedString("Combined modules")
@@ -102,6 +99,7 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
         self.menuBarItem?.button?.target = self
         self.menuBarItem?.button?.action = #selector(self.handleClick)
         self.menuBarItem?.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        self.menuBarItem?.autosaveName = "CombinedModules"
         
         DispatchQueue.main.async(execute: {
             self.recalculate()
@@ -223,8 +221,8 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
         
         var userInfo: [String: Any] = [
             "module": module.name,
-            "origin": window.frame.origin,
-            "center": window.frame.width/2
+            "origin": NSPoint(x: window.frame.origin.x + module.menuBar.view.frame.minX, y: window.frame.origin.y),
+            "center": module.menuBar.view.frame.width / 2
         ]
         let widgetLocation = module.menuBar.view.convert(location, from: self.view)
         let widgets = module.menuBar.activeWidgets

@@ -37,6 +37,7 @@ internal class SetupWindow: NSWindow, NSWindowDelegate {
         self.isReleasedWhenClosed = false
         self.delegate = self
         self.title = localizedString("Stats Setup")
+        self.standardWindowButton(.closeButton)?.isEnabled = !self.view.needsCompulsoryRestore
         
         self.positionCenter()
         self.setIsVisible(false)
@@ -44,6 +45,10 @@ internal class SetupWindow: NSWindow, NSWindowDelegate {
         let windowController = NSWindowController()
         windowController.window = self
         windowController.loadWindow()
+        
+        self.view.onRestoreCompleted = { [weak self] in
+            self?.standardWindowButton(.closeButton)?.isEnabled = true
+        }
     }
     
     internal func show() {
@@ -51,10 +56,28 @@ internal class SetupWindow: NSWindow, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         self.makeKeyAndOrderFront(nil)
         self.orderFrontRegardless()
+        if self.view.needsCompulsoryRestore {
+            self.view.focusRestorePage()
+            self.presentCompulsoryRestorePopup()
+        }
     }
     
     internal func hide() {
+        guard !self.view.needsCompulsoryRestore else {
+            self.view.focusRestorePage()
+            self.presentCompulsoryRestorePopup()
+            return
+        }
         self.close()
+    }
+    
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if self.view.needsCompulsoryRestore {
+            self.view.focusRestorePage()
+            self.presentCompulsoryRestorePopup()
+            return false
+        }
+        return true
     }
     
     func windowWillClose(_ notification: Notification) {
@@ -62,6 +85,30 @@ internal class SetupWindow: NSWindow, NSWindowDelegate {
         let onClose = self.onClose
         DispatchQueue.main.async {
             onClose?()
+        }
+    }
+    
+    private func presentCompulsoryRestorePopup() {
+        guard let summary = self.view.backupSummary, self.view.needsCompulsoryRestore else { return }
+        let df = DateFormatter()
+        df.dateStyle = .medium
+        df.timeStyle = .short
+        let upText = Units(bytes: summary.totalUpload).getReadableMemory()
+        let downText = Units(bytes: summary.totalDownload).getReadableMemory()
+        
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = localizedString("Restore Old Network Data")
+        alert.informativeText = "A saved backup from \(df.string(from: summary.backedUpAt)) (\(summary.appCount) apps, ↑ \(upText) / ↓ \(downText)) was found in \(summary.fileURL.path).\n\nRestoring your old data is required to complete first-time setup."
+        alert.addButton(withTitle: localizedString("Restore Old Data"))
+        
+        alert.beginSheetModal(for: self) { [weak self] _ in
+            guard let self else { return }
+            if self.view.performRestore() {
+                self.standardWindowButton(.closeButton)?.isEnabled = true
+            } else {
+                self.presentCompulsoryRestorePopup()
+            }
         }
     }
     
@@ -78,21 +125,53 @@ internal class SetupWindow: NSWindow, NSWindowDelegate {
 }
 
 private class SetupContainer: NSStackView {
-    private let pages: [NSView] = [SetupView_welcome(), SetupView_preset(), SetupView_startAtLogin(), SetupView_update(), SetupView_end()]
+    internal let backupSummary: App_Network_BackupSummary? = AppUsageStore.shared.availableBackupSummary()
+    private var restoreView: SetupView_restoreBackup? = nil
+    private let pages: [NSView]
+    internal var onRestoreCompleted: (() -> Void)?
+    internal var needsCompulsoryRestore: Bool {
+        guard let restoreView = self.restoreView else { return false }
+        return !restoreView.isRestored
+    }
     
     private var main: NSView = NSView()
     private var prevBtn: NSButton = NSButton()
     private var nextBtn: NSButton = NSButton()
     
     init() {
+        var list: [NSView] = [SetupView_welcome()]
+        if let summary = self.backupSummary {
+            let rv = SetupView_restoreBackup(summary: summary)
+            self.restoreView = rv
+            list.append(rv)
+        }
+        list.append(contentsOf: [SetupView_preset(), SetupView_startAtLogin(), SetupView_update(), SetupView_end()])
+        self.pages = list
+        
         super.init(frame: NSRect(x: 0, y: 0, width: setupSize.width, height: setupSize.height))
         self.orientation = .vertical
         self.spacing = 0
+        
+        self.restoreView?.onRestored = { [weak self] in
+            self?.syncNavigationButtons()
+            self?.onRestoreCompleted?()
+        }
         
         self.addArrangedSubview(self.main)
         self.addArrangedSubview(self.footerView())
         
         self.setView(i: 0)
+    }
+    
+    internal func focusRestorePage() {
+        if let rv = self.restoreView, let idx = self.pages.firstIndex(where: { $0 === rv }) {
+            self.setView(i: idx)
+        }
+    }
+    
+    @discardableResult
+    internal func performRestore() -> Bool {
+        return self.restoreView?.triggerRestore() ?? false
     }
     
     required init?(coder: NSCoder) {
@@ -151,6 +230,9 @@ private class SetupContainer: NSStackView {
     
     @objc private func next() {
         if let current = self.main.subviews.first, let idx = self.pages.firstIndex(where: { $0 == current }) {
+            if let rv = self.restoreView, current === rv, !rv.isRestored {
+                return
+            }
             if idx+1 >= self.pages.count, let window = self.window as? SetupWindow {
                 window.hide()
                 return
@@ -159,24 +241,118 @@ private class SetupContainer: NSStackView {
         }
     }
     
+    private func syncNavigationButtons() {
+        guard let current = self.main.subviews.first, let i = self.pages.firstIndex(where: { $0 == current }) else { return }
+        self.setView(i: i)
+    }
+    
     private func setView(i: Int) {
         guard self.pages.indices.contains(i) else { return }
+        let onRestorePage = (self.restoreView != nil && self.pages[i] === self.restoreView)
         
         if i == 0 {
             self.prevBtn.isEnabled = false
-            self.nextBtn.isEnabled = true
+            self.nextBtn.isEnabled = !self.needsCompulsoryRestore || !onRestorePage
+            self.nextBtn.title = localizedString("Next")
+            self.nextBtn.toolTip = localizedString("Next page")
         } else if i == self.pages.count-1 {
+            self.prevBtn.isEnabled = true
+            self.nextBtn.isEnabled = !self.needsCompulsoryRestore
             self.nextBtn.title = localizedString("Finish")
             self.nextBtn.toolTip = localizedString("Finish setup")
         } else {
             self.prevBtn.isEnabled = true
-            self.nextBtn.isEnabled = true
+            self.nextBtn.isEnabled = !(onRestorePage && self.needsCompulsoryRestore)
             self.nextBtn.title = localizedString("Next")
             self.nextBtn.toolTip = localizedString("Next page")
         }
         
         self.main.subviews.forEach({ $0.removeFromSuperview() })
         self.main.addSubview(self.pages[i])
+    }
+}
+
+private class SetupView_restoreBackup: NSStackView {
+    internal private(set) var isRestored: Bool = false
+    internal var onRestored: (() -> Void)?
+    
+    private let summary: App_Network_BackupSummary
+    private let statusField = TextView()
+    private let restoreButton = NSButton()
+    
+    init(summary: App_Network_BackupSummary) {
+        self.summary = summary
+        super.init(frame: NSRect(x: 0, y: 0, width: setupSize.width, height: setupSize.height - 60))
+        
+        let container: NSGridView = NSGridView()
+        container.rowSpacing = 12
+        container.yPlacement = .center
+        container.xPlacement = .center
+        
+        let title: NSTextField = TextView()
+        title.alignment = .center
+        title.font = NSFont.systemFont(ofSize: 20, weight: .semibold)
+        title.stringValue = localizedString("Restore Network Data")
+        title.isSelectable = false
+        
+        let df = DateFormatter()
+        df.dateStyle = .medium
+        df.timeStyle = .short
+        let upText = Units(bytes: summary.totalUpload).getReadableMemory()
+        let downText = Units(bytes: summary.totalDownload).getReadableMemory()
+        
+        let details: NSTextField = TextView()
+        details.alignment = .center
+        details.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        details.stringValue = "Backup from \(df.string(from: summary.backedUpAt)) • \(summary.appCount) apps\nUpload: \(upText)  •  Download: \(downText)\nRestoring old data is required for first-time setup."
+        details.isSelectable = false
+        
+        self.restoreButton.bezelStyle = .rounded
+        self.restoreButton.controlSize = .large
+        self.restoreButton.title = localizedString("Restore Old Data")
+        self.restoreButton.target = self
+        self.restoreButton.action = #selector(self.restoreClicked)
+        
+        self.statusField.alignment = .center
+        self.statusField.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        self.statusField.textColor = .secondaryLabelColor
+        self.statusField.stringValue = summary.fileURL.path
+        self.statusField.isSelectable = false
+        
+        container.addRow(with: [title])
+        container.addRow(with: [details])
+        container.addRow(with: [self.restoreButton])
+        container.addRow(with: [self.statusField])
+        
+        container.row(at: 0).height = 60
+        container.row(at: 1).height = 70
+        container.row(at: 2).height = 44
+        container.row(at: 3).height = 36
+        
+        self.addArrangedSubview(container)
+    }
+    
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    
+    @objc private func restoreClicked() {
+        _ = self.triggerRestore()
+    }
+    
+    @discardableResult
+    internal func triggerRestore() -> Bool {
+        if self.isRestored { return true }
+        if AppUsageStore.shared.restoreFromBackup() {
+            self.isRestored = true
+            self.restoreButton.isEnabled = false
+            self.restoreButton.title = localizedString("Data Restored")
+            self.statusField.textColor = .systemGreen
+            self.statusField.stringValue = "Restored \(self.summary.appCount) apps successfully. Click Next to continue."
+            self.onRestored?()
+            return true
+        }
+        return false
     }
 }
 
@@ -224,34 +400,34 @@ private class SetupView_welcome: NSStackView {
 private class SetupView_preset: NSStackView {
     private let presets: [(name: String, items: [(module: ModuleType, widget: widget_t)])] = [
         (name: "Default", items: [
-            (.CPU, .mini),
-            (.RAM, .mini),
+            (.battery, .battery),
             (.disk, .mini),
-            (.network, .speed),
-            (.battery, .battery)
+            (.RAM, .mini),
+            (.CPU, .mini),
+            (.network, .speed)
         ]),
         (name: "Basic", items: [
-            (.CPU, .mini),
-            (.RAM, .mini)
+            (.RAM, .mini),
+            (.CPU, .mini)
         ]),
         (name: "Recommended", items: [
-            (.CPU, .mini),
-            (.RAM, .barChart),
             (.disk, .barChart),
+            (.RAM, .barChart),
+            (.CPU, .mini),
             (.network, .speed)
         ]),
         (name: "Extended", items: [
-            (.CPU, .lineChart),
-            (.GPU, .mini),
-            (.RAM, .barChart),
-            (.disk, .barChart),
+            (.battery, .battery),
             (.sensors, .label),
-            (.network, .speed),
-            (.battery, .battery)
+            (.disk, .barChart),
+            (.RAM, .barChart),
+            (.GPU, .mini),
+            (.CPU, .lineChart),
+            (.network, .speed)
         ])
     ]
     
-    private let allModules: [ModuleType] = [.CPU, .GPU, .RAM, .disk, .sensors, .network, .battery, .bluetooth, .clock]
+    private let allModules: [ModuleType] = [.clock, .bluetooth, .battery, .sensors, .disk, .RAM, .GPU, .CPU, .network]
     private var radios: [NSButton] = []
     private var bars: [NSView] = []
     

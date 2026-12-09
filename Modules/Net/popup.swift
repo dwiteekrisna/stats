@@ -63,6 +63,32 @@ internal class Popup: PopupWrapper {
     private var processesView: NSView? = nil
     private var processes: ProcessesView? = nil
     
+    private var appListView: AppListView? = nil
+    private var compactDetailsExpanded: Bool = false
+    private var compactUploadLabel: NSTextField? = nil
+    private var compactDownloadLabel: NSTextField? = nil
+    private var compactStatusPill: CompactHeaderPill? = nil
+    private var compactStatusDot: NSView? = nil
+    private var compactStatusLabel: NSTextField? = nil
+    private var compactFooterSummaryLabel: NSTextField? = nil
+    private var compactFooterChevron: NSImageView? = nil
+    private var collapsibleDetailsContainer: NSStackView? = nil
+    
+    private var effectivePopoverUploadColor: NSColor {
+        self.uploadColorState == .secondRed
+            ? NSColor(srgbRed: 1.000, green: 0.431, blue: 0.655, alpha: 1.0)
+            : self.uploadColor
+    }
+    private var effectivePopoverDownloadColor: NSColor {
+        self.downloadColorState == .secondBlue
+            ? NSColor(srgbRed: 0.220, green: 0.741, blue: 0.973, alpha: 1.0)
+            : self.downloadColor
+    }
+    
+    private var appTrackingEnabled: Bool {
+        Store.shared.bool(key: "\(self.title)_appTrackingEnabled", defaultValue: true)
+    }
+    
     private var chart: NetworkChartView? = nil
     private var reverseOrderState: Bool = false
     private var chartHistory: Int = 180
@@ -105,6 +131,7 @@ internal class Popup: PopupWrapper {
         return value
     }
     private var uploadColorState: SColor = .secondRed
+    private var rangeObserver: NSObjectProtocol?
     private var uploadColor: NSColor {
         var value = NSColor.systemRed
         if let color = self.uploadColorState.additional as? NSColor {
@@ -115,6 +142,7 @@ internal class Popup: PopupWrapper {
     
     public init(_ module: ModuleType) {
         super.init(module, frame: NSRect(x: 0, y: 0, width: Constants.Popup.width, height: 0))
+        self.frame.size.width = self.appTrackingEnabled ? 356 : Constants.Popup.width
         
         self.spacing = 0
         self.orientation = .vertical
@@ -130,6 +158,17 @@ internal class Popup: PopupWrapper {
         self.publicIPState = Store.shared.bool(key: "\(self.title)_publicIP", defaultValue: self.publicIPState)
         self.interfaceDetailsState = Store.shared.bool(key: "\(self.title)_interfaceDetails", defaultValue: self.interfaceDetailsState)
         self.emojiCCState = Store.shared.bool(key: "\(self.title)_emojiCC", defaultValue: self.emojiCCState)
+        
+        self.rangeObserver = NotificationCenter.default.addObserver(forName: .appUsageRangeChanged, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.contentLoaded else { return }
+            self.refreshTotalFields()
+        }
+    }
+    
+    deinit {
+        if let observer = self.rangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
     
     required init?(coder: NSCoder) {
@@ -137,16 +176,40 @@ internal class Popup: PopupWrapper {
     }
     
     public override func loadContent() {
-        self.addSection(self.initDashboard())
-        self.addArrangedSubview(self.initChart())
-        self.addArrangedSubview(self.initConnectivityChart())
-        self.addArrangedSubview(self.initDetails())
-        self.addArrangedSubview(self.initInterface())
-        self.addArrangedSubview(self.initAddress())
-        self.addArrangedSubview(self.initProcesses())
+        self.frame.size.width = self.appTrackingEnabled ? 356 : Constants.Popup.width
         
-        if !self.publicIPState {
-            self.addressView?.removeFromSuperview()
+        if self.appTrackingEnabled {
+            self.addSection(self.initCompactStatusHeader())
+            self.addSection(self.initAppUsage())
+            self.addSection(self.initCompactFooterToggle())
+            
+            let container = NSStackView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: 0))
+            container.orientation = .vertical
+            container.spacing = 0
+            container.isHidden = !self.compactDetailsExpanded
+            let detailsView = self.initDetails()
+            let ifaceView = self.initInterface()
+            let addrView = self.initAddress()
+            container.addArrangedSubview(detailsView)
+            container.addArrangedSubview(ifaceView)
+            container.addArrangedSubview(addrView)
+            [detailsView, ifaceView, addrView].forEach { $0.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true }
+            if !self.publicIPState {
+                self.addressView?.removeFromSuperview()
+            }
+            self.collapsibleDetailsContainer = container
+            self.addSection(container)
+        } else {
+            self.addSection(self.initDashboard())
+            self.addArrangedSubview(self.initChart())
+            self.addArrangedSubview(self.initConnectivityChart())
+            self.addArrangedSubview(self.initDetails())
+            self.addArrangedSubview(self.initInterface())
+            self.addArrangedSubview(self.initAddress())
+            self.addArrangedSubview(self.initProcesses())
+            if !self.publicIPState {
+                self.addressView?.removeFromSuperview()
+            }
         }
         
         self.resizeToFitContent()
@@ -155,6 +218,14 @@ internal class Popup: PopupWrapper {
     public override func unloadContent() {
         self.uploadRow = nil
         self.downloadRow = nil
+        self.compactUploadLabel = nil
+        self.compactDownloadLabel = nil
+        self.compactStatusPill = nil
+        self.compactStatusDot = nil
+        self.compactStatusLabel = nil
+        self.compactFooterSummaryLabel = nil
+        self.compactFooterChevron = nil
+        self.collapsibleDetailsContainer = nil
         self.downloadColorView = nil
         self.uploadColorView = nil
         self.totalUploadLabel = nil
@@ -186,6 +257,7 @@ internal class Popup: PopupWrapper {
         self.publicIPv6View = nil
         self.processesView = nil
         self.processes = nil
+        self.appListView = nil
         self.chart = nil
         self.connectivityChart = nil
         self.locationPermissionButton = nil
@@ -195,6 +267,7 @@ internal class Popup: PopupWrapper {
         self.replay(self.processesCache, render: self.renderProcesses)
         self.replay(self.usageCache, render: self.renderUsage)
         self.replay(self.connectivityCache, render: self.renderConnectivity)
+        self.appListView?.updateAppearance(downloadColor: self.downloadColor, uploadColor: self.uploadColor, base: self.base, speedUnit: self.speedUnit)
     }
     
     public override func disappear() {
@@ -439,7 +512,208 @@ internal class Popup: PopupWrapper {
         return view
     }
     
+    private func initAppUsage() -> NSView {
+        let view = AppListView(width: self.frame.width, downloadColor: self.downloadColor, uploadColor: self.uploadColor)
+        view.onSizeChanged = { [weak self] in
+            self?.resizeToFitContent()
+        }
+        self.appListView = view
+        return view
+    }
+    
+    private func initCompactStatusHeader() -> NSView {
+        let row = NSStackView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: 40))
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.edgeInsets = NSEdgeInsets(top: 6, left: 4, bottom: 4, right: 4)
+        row.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        
+        let speedPill = CompactHeaderPill(cornerRadius: 13)
+        let upLbl = NSTextField(labelWithString: "↑ 0 KB/s")
+        upLbl.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        upLbl.textColor = self.effectivePopoverUploadColor
+        
+        let sepDot = NSView()
+        sepDot.wantsLayer = true
+        sepDot.layer?.cornerRadius = 1.5
+        sepDot.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.24).cgColor
+        sepDot.translatesAutoresizingMaskIntoConstraints = false
+        sepDot.widthAnchor.constraint(equalToConstant: 3).isActive = true
+        sepDot.heightAnchor.constraint(equalToConstant: 3).isActive = true
+        
+        let downLbl = NSTextField(labelWithString: "↓ 0 KB/s")
+        downLbl.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        downLbl.textColor = self.effectivePopoverDownloadColor
+        self.compactUploadLabel = upLbl
+        self.compactDownloadLabel = downLbl
+        
+        let speedStack = NSStackView(views: [upLbl, sepDot, downLbl])
+        speedStack.orientation = .horizontal
+        speedStack.alignment = .centerY
+        speedStack.spacing = 8
+        speedStack.edgeInsets = NSEdgeInsets(top: 5, left: 11, bottom: 5, right: 11)
+        speedStack.translatesAutoresizingMaskIntoConstraints = false
+        speedPill.addSubview(speedStack)
+        NSLayoutConstraint.activate([
+            speedStack.leadingAnchor.constraint(equalTo: speedPill.leadingAnchor),
+            speedStack.trailingAnchor.constraint(equalTo: speedPill.trailingAnchor),
+            speedStack.topAnchor.constraint(equalTo: speedPill.topAnchor),
+            speedStack.bottomAnchor.constraint(equalTo: speedPill.bottomAnchor)
+        ])
+        
+        let statusPill = CompactHeaderPill(cornerRadius: 13, statusOnline: true)
+        self.compactStatusPill = statusPill
+        
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 3.5
+        dot.layer?.backgroundColor = NSColor(srgbRed: 0.204, green: 0.827, blue: 0.600, alpha: 1.0).cgColor
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.widthAnchor.constraint(equalToConstant: 7).isActive = true
+        dot.heightAnchor.constraint(equalToConstant: 7).isActive = true
+        self.compactStatusDot = dot
+        
+        let statusLbl = NSTextField(labelWithString: localizedString("Online"))
+        statusLbl.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        statusLbl.textColor = NSColor(srgbRed: 0.655, green: 0.953, blue: 0.816, alpha: 1.0)
+        self.compactStatusLabel = statusLbl
+        
+        let statusStack = NSStackView(views: [dot, statusLbl])
+        statusStack.orientation = .horizontal
+        statusStack.alignment = .centerY
+        statusStack.spacing = 6
+        statusStack.edgeInsets = NSEdgeInsets(top: 5, left: 11, bottom: 5, right: 11)
+        statusStack.translatesAutoresizingMaskIntoConstraints = false
+        statusPill.addSubview(statusStack)
+        NSLayoutConstraint.activate([
+            statusStack.leadingAnchor.constraint(equalTo: statusPill.leadingAnchor),
+            statusStack.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor),
+            statusStack.topAnchor.constraint(equalTo: statusPill.topAnchor),
+            statusStack.bottomAnchor.constraint(equalTo: statusPill.bottomAnchor)
+        ])
+        
+        row.addArrangedSubview(speedPill)
+        row.addArrangedSubview(NSView())
+        row.addArrangedSubview(statusPill)
+        
+        self.setUploadDownloadFields()
+        return row
+    }
+    
+    private func initCompactFooterToggle() -> NSView {
+        let footer = NSButton(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: 28))
+        footer.title = ""
+        footer.isBordered = false
+        footer.target = self
+        footer.action = #selector(self.toggleCompactDetails)
+        footer.translatesAutoresizingMaskIntoConstraints = false
+        footer.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        
+        let divider = NSView()
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.10).cgColor
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        
+        let summary = NSTextField(labelWithString: localizedString("Network Details"))
+        summary.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        summary.textColor = .secondaryLabelColor
+        summary.lineBreakMode = .byTruncatingTail
+        summary.translatesAutoresizingMaskIntoConstraints = false
+        self.compactFooterSummaryLabel = summary
+        
+        let chevron = NSImageView()
+        chevron.image = NSImage(systemSymbolName: self.compactDetailsExpanded ? "chevron.up" : "chevron.down", accessibilityDescription: nil)
+        chevron.contentTintColor = .secondaryLabelColor
+        chevron.translatesAutoresizingMaskIntoConstraints = false
+        self.compactFooterChevron = chevron
+        
+        footer.addSubview(divider)
+        footer.addSubview(summary)
+        footer.addSubview(chevron)
+        NSLayoutConstraint.activate([
+            divider.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 4),
+            divider.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -4),
+            divider.topAnchor.constraint(equalTo: footer.topAnchor),
+            divider.heightAnchor.constraint(equalToConstant: 0.75),
+            
+            summary.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 6),
+            summary.centerYAnchor.constraint(equalTo: footer.centerYAnchor, constant: -1),
+            summary.trailingAnchor.constraint(lessThanOrEqualTo: chevron.leadingAnchor, constant: -6),
+            chevron.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -6),
+            chevron.centerYAnchor.constraint(equalTo: footer.centerYAnchor, constant: -1),
+            chevron.widthAnchor.constraint(equalToConstant: 11),
+            chevron.heightAnchor.constraint(equalToConstant: 11)
+        ])
+        return footer
+    }
+    
+    @objc private func toggleCompactDetails() {
+        self.compactDetailsExpanded.toggle()
+        self.collapsibleDetailsContainer?.isHidden = !self.compactDetailsExpanded
+        self.compactFooterChevron?.image = NSImage(
+            systemSymbolName: self.compactDetailsExpanded ? "chevron.up" : "chevron.down",
+            accessibilityDescription: nil
+        )
+        self.resizeToFitContent()
+    }
+    
     // MARK: - Updates
+    
+    public func appUsageUpdated() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.contentLoaded else { return }
+            self.refreshTotalFields()
+            if self.window?.isVisible == true {
+                self.appListView?.reloadData()
+            }
+        }
+    }
+    
+    private func resolvedTotals(from usage: Network_Usage? = nil) -> (upload: Int64, download: Int64) {
+        if self.appTrackingEnabled {
+            return AppUsageStore.shared.syncedTotalUsage(preferAppRange: false)
+        }
+        let u = usage ?? self.usageCache.value
+        return (upload: u?.total.upload ?? 0, download: u?.total.download ?? 0)
+    }
+    
+    private func refreshTotalFields(with usage: Network_Usage? = nil) {
+        let totals = self.resolvedTotals(from: usage)
+        let upStr = Units(bytes: totals.upload).getReadableMemory()
+        let downStr = Units(bytes: totals.download).getReadableMemory()
+        
+        self.totalUploadField?.stringValue = upStr
+        self.totalDownloadField?.stringValue = downStr
+        
+        if let summaryLbl = self.compactFooterSummaryLabel {
+            let currentUsage = usage ?? self.usageCache.value
+            let ifacePart = currentUsage?.interface?.BSDName ?? localizedString("Disconnected")
+            let ipPart = currentUsage?.laddr.v4 ?? currentUsage?.laddr.v6 ?? "—"
+            
+            let attr = NSMutableAttributedString(string: "\(ifacePart)  •  \(ipPart)  •  ", attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium),
+                .foregroundColor: NSColor.secondaryLabelColor
+            ])
+            attr.append(NSAttributedString(string: "↑\(upStr)", attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
+                .foregroundColor: self.effectivePopoverUploadColor
+            ]))
+            attr.append(NSAttributedString(string: "  ↓\(downStr)", attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
+                .foregroundColor: self.effectivePopoverDownloadColor
+            ]))
+            summaryLbl.attributedStringValue = attr
+        }
+    }
+    
+    public func appUsageSettingsUpdated() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.contentLoaded else { return }
+            self.releaseContent()
+            self.prepareForDisplay()
+        }
+    }
     
     public func numberOfProcessesUpdated() {
         if self.processes?.count == self.numberOfProcesses { return }
@@ -484,16 +758,20 @@ internal class Popup: PopupWrapper {
         self.downloadValue = value.bandwidth.download
         self.setUploadDownloadFields()
         
-        self.totalUploadField?.stringValue = Units(bytes: value.total.upload).getReadableMemory()
-        self.totalDownloadField?.stringValue = Units(bytes: value.total.download).getReadableMemory()
+        self.refreshTotalFields(with: value)
         
         let form = DateComponentsFormatter()
         form.maximumUnitCount = 2
         form.unitsStyle = .full
         form.allowedUnits = [.day, .hour, .minute]
         
-        let duration = value.lastReset.flatMap { form.string(from: $0, to: Date()) }
-        let tooltip = duration.map { localizedString("Last reset", $0) }
+        let tooltip: String?
+        if self.appTrackingEnabled {
+            tooltip = AppUsageStore.syncedRange(preferAppRange: false).displayName
+        } else {
+            let duration = value.lastReset.flatMap { form.string(from: $0, to: Date()) }
+            tooltip = duration.map { localizedString("Last reset", $0) }
+        }
         self.totalUploadLabel?.toolTip = tooltip
         self.totalDownloadLabel?.toolTip = tooltip
         
@@ -711,6 +989,21 @@ internal class Popup: PopupWrapper {
         self.latencyField?.stringValue = latency
         self.jitterField?.stringValue = jitter
         
+        if let dot = self.compactStatusDot, let statusLbl = self.compactStatusLabel {
+            let isOnline = (value?.status == true)
+            self.compactStatusPill?.setStatus(online: isOnline)
+            let emeraldDot = NSColor(srgbRed: 0.204, green: 0.827, blue: 0.600, alpha: 1.0)
+            let emeraldText = NSColor(srgbRed: 0.655, green: 0.953, blue: 0.816, alpha: 1.0)
+            let offlineDot = NSColor(srgbRed: 0.973, green: 0.443, blue: 0.443, alpha: 1.0)
+            dot.layer?.backgroundColor = (isOnline ? emeraldDot : offlineDot).cgColor
+            statusLbl.textColor = isOnline ? emeraldText : offlineDot
+            if isOnline, let avg = (self.latency.isEmpty ? nil : Int((self.latency.reduce(0, +) / Double(self.latency.count)).rounded())) {
+                statusLbl.stringValue = "\(localizedString("Online"))  •  \(avg) ms"
+            } else {
+                statusLbl.stringValue = status
+            }
+        }
+        
         self.connectivityChart?.display()
     }
     
@@ -808,6 +1101,7 @@ internal class Popup: PopupWrapper {
             self.processes?.setColor(1, color)
             self.uploadColorView?.layer?.backgroundColor = color.cgColor
             self.chart?.setColors(out: color)
+            self.appListView?.updateAppearance(downloadColor: self.downloadColor, uploadColor: color, base: self.base, speedUnit: self.speedUnit)
         }
     }
     @objc private func toggleDownloadColor(_ sender: NSMenuItem) {
@@ -819,6 +1113,7 @@ internal class Popup: PopupWrapper {
             self.processes?.setColor(0, color)
             self.downloadColorView?.layer?.backgroundColor = color.cgColor
             self.chart?.setColors(in: color)
+            self.appListView?.updateAppearance(downloadColor: color, uploadColor: self.uploadColor, base: self.base, speedUnit: self.speedUnit)
         }
     }
     @objc private func toggleReverseOrder(_ sender: NSControl) {
@@ -851,7 +1146,13 @@ internal class Popup: PopupWrapper {
             if !self.publicIPState {
                 self.addressView?.removeFromSuperview()
             } else if let view = self.addressView {
-                self.insertArrangedSubview(view, at: 4)
+                let targetIndex: Int
+                if let iface = self.interfaceView, let idx = self.arrangedSubviews.firstIndex(of: iface) {
+                    targetIndex = idx + 1
+                } else {
+                    targetIndex = min(4, self.arrangedSubviews.count)
+                }
+                self.insertArrangedSubview(view, at: targetIndex)
             }
             self.resizeToFitContent()
         })
@@ -905,6 +1206,11 @@ internal class Popup: PopupWrapper {
         
         self.uploadRow?.setSpeed(upload.0, unit: upload.1)
         self.downloadRow?.setSpeed(download.0, unit: download.1)
+        
+        self.compactUploadLabel?.stringValue = "↑ \(upload.0) \(upload.1)"
+        self.compactUploadLabel?.textColor = self.effectivePopoverUploadColor
+        self.compactDownloadLabel?.stringValue = "↓ \(download.0) \(download.1)"
+        self.compactDownloadLabel?.textColor = self.effectivePopoverDownloadColor
     }
     
     @objc private func refreshPublicIP() {
@@ -916,8 +1222,10 @@ internal class Popup: PopupWrapper {
     
     @objc private func resetTotalNetworkUsage() {
         NotificationCenter.default.post(name: .resetTotalNetworkUsage, object: nil, userInfo: nil)
-        self.totalUploadField?.stringValue = Units(bytes: 0).getReadableMemory()
-        self.totalDownloadField?.stringValue = Units(bytes: 0).getReadableMemory()
+        if self.appTrackingEnabled {
+            AppUsageStore.shared.resetAllUsage()
+        }
+        self.refreshTotalFields()
     }
 }
 
@@ -991,5 +1299,47 @@ private class BandwidthRow: NSView {
         self.iconTile.layer?.backgroundColor = color.withAlphaComponent(0.1).cgColor
         self.valueView.textColor = color
         self.unitView.textColor = color
+    }
+}
+
+private class CompactHeaderPill: NSView {
+    private var statusOnline: Bool?
+    
+    override var wantsUpdateLayer: Bool { true }
+    
+    init(cornerRadius: CGFloat = 13, statusOnline: Bool? = nil) {
+        self.statusOnline = statusOnline
+        super.init(frame: .zero)
+        self.wantsLayer = true
+        self.layer?.cornerRadius = cornerRadius
+        self.layer?.borderWidth = 0.75
+        self.layer?.masksToBounds = true
+    }
+    
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    
+    func setStatus(online: Bool) {
+        self.statusOnline = online
+        self.needsDisplay = true
+    }
+    
+    override func updateLayer() {
+        self.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = self.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            if let online = self.statusOnline {
+                if online {
+                    self.layer?.backgroundColor = NSColor(srgbRed: 0.024, green: 0.306, blue: 0.231, alpha: isDark ? 0.45 : 0.72).cgColor
+                    self.layer?.borderColor = NSColor(srgbRed: 0.204, green: 0.827, blue: 0.600, alpha: 0.32).cgColor
+                } else {
+                    self.layer?.backgroundColor = NSColor(srgbRed: 0.498, green: 0.114, blue: 0.114, alpha: isDark ? 0.42 : 0.70).cgColor
+                    self.layer?.borderColor = NSColor(srgbRed: 0.973, green: 0.443, blue: 0.443, alpha: 0.32).cgColor
+                }
+            } else {
+                self.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.055) : NSColor.black.withAlphaComponent(0.05)).cgColor
+                self.layer?.borderColor = (isDark ? NSColor.white.withAlphaComponent(0.095) : NSColor.black.withAlphaComponent(0.09)).cgColor
+            }
+        }
     }
 }

@@ -14,6 +14,7 @@ import Kit
 import SystemConfiguration
 import CoreWLAN
 import CoreLocation
+import Darwin
 
 // swiftlint:disable control_statement
 extension CWPHYMode: @retroactive CustomStringConvertible {
@@ -108,18 +109,27 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
         set { self.variablesQueue.sync { self._usage = newValue } }
     }
     
-    private let virtualInterfacePrefixes = ["utun", "ipsec", "ppp", "tun", "tap", "gif", "stf", "wg"]
+    private static let virtualInterfacePrefixes = ["utun", "ipsec", "ppp", "tun", "tap", "gif", "stf", "wg"]
+    
+    internal static func resolvePrimaryPhysicalInterface() -> String {
+        guard let global = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString),
+              let name = global["PrimaryInterface"] as? String else {
+            return ""
+        }
+        if Self.isVirtualInterface(name), let physical = Self.physicalInterface() {
+            return physical
+        }
+        return name
+    }
+    
+    internal static func resolveActiveInterfaceID() -> String {
+        let primary = Self.resolvePrimaryPhysicalInterface()
+        let saved = Store.shared.string(key: "Network_interface", defaultValue: primary)
+        return saved.isEmpty ? primary : saved
+    }
     
     private var primaryInterface: String {
-        get {
-            guard let global = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString), let name = global["PrimaryInterface"] as? String else {
-                return ""
-            }
-            if self.isVirtualInterface(name), let physical = self.physicalInterface() {
-                return physical
-            }
-            return name
-        }
+        Self.resolvePrimaryPhysicalInterface()
     }
     
     private var interfaceID: String {
@@ -131,15 +141,15 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     private var lastReader: String?
     private var previousCounters: Bandwidth?
     
-    private func isVirtualInterface(_ name: String) -> Bool {
-        return self.virtualInterfacePrefixes.contains(where: { name.hasPrefix($0) })
+    private static func isVirtualInterface(_ name: String) -> Bool {
+        return Self.virtualInterfacePrefixes.contains(where: { name.hasPrefix($0) })
     }
     
-    private func physicalInterface() -> String? {
+    private static func physicalInterface() -> String? {
         if let setup = SCDynamicStoreCopyValue(nil, "Setup:/Network/Global/IPv4" as CFString), let order = setup["ServiceOrder"] as? [String] {
             for serviceID in order {
                 guard let service = SCDynamicStoreCopyValue(nil, "State:/Network/Service/\(serviceID)/IPv4" as CFString) as? [String: Any],
-                      service["Router"] != nil, let name = service["InterfaceName"] as? String, !self.isVirtualInterface(name) else {
+                      service["Router"] != nil, let name = service["InterfaceName"] as? String, !Self.isVirtualInterface(name) else {
                     continue
                 }
                 return name
@@ -159,7 +169,7 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
                 continue
             }
             let name = String(cString: current.pointee.ifa_name)
-            if !self.isVirtualInterface(name) {
+            if !Self.isVirtualInterface(name) {
                 return name
             }
         }
@@ -709,7 +719,11 @@ internal class UsageReader: Reader<Network_Usage>, CWEventDelegate, CLLocationMa
     }
     
     private func getBytesInfo() -> Bandwidth? {
-        let index = if_nametoindex(self.interfaceID)
+        Self.interfaceByteCounters(for: self.interfaceID)
+    }
+    
+    internal static func interfaceByteCounters(for interfaceID: String) -> Bandwidth? {
+        let index = if_nametoindex(interfaceID)
         guard index != 0 else { return nil }
         
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, Int32(index)]
@@ -957,6 +971,782 @@ public class ProcessReader: Reader<[Network_Process]> {
         }
         
         self.callback(processes.suffix(self.numberOfProcesses).reversed())
+    }
+}
+
+// MARK: - Per-App Network Usage Reader
+
+public class AppNetworkReader: Reader<[App_Network_Record]> {
+    private let title: String = "Network"
+    private var previous: [Int: (bundleID: String, name: String, download: Int64, upload: Int64)] = [:]
+    private var pidResolutionCache: [Int: (bundleID: String, name: String, appURL: URL?)] = [:]
+    private let iconCache = NSCache<NSString, NSData>()
+    private var lastReadTime: Date?
+    private var deletedCheckCounter: Int = 0
+    private var previousIfID: String = ""
+    private var previousIfCounters: Bandwidth?
+    private var hwCreditUpload: Int64 = 0
+    private var hwCreditDownload: Int64 = 0
+    
+    // Persistent streaming nettop state (preserves closed sockets & short-lived exited processes between polls)
+    private let streamQueue = DispatchQueue(label: "eu.exelban.Stats.AppNetworkReader.Stream")
+    private let sampleQueue = DispatchQueue(label: "eu.exelban.Stats.AppNetworkReader.Sample")
+    private var streamProcess: Process?
+    private var streamPipe: Pipe?
+    private var streamBuffer: String = ""
+    private var streamRows: [String] = []
+    private var streamSampleIndex: Int = 0
+    private var streamIntervalSeconds: Int = 2
+    private var lastStreamSampleAt: Date = .distantPast
+    private var streamFlushWorkItem: DispatchWorkItem?
+    
+    private var appTrackingEnabled: Bool {
+        Store.shared.bool(key: "\(self.title)_appTrackingEnabled", defaultValue: true)
+    }
+    
+    private var showDeletedApps: Bool {
+        Store.shared.bool(key: "\(self.title)_showDeletedApps", defaultValue: true)
+    }
+    
+    deinit {
+        self.streamFlushWorkItem?.cancel()
+        self.streamFlushWorkItem = nil
+        self.streamPipe?.fileHandleForReading.readabilityHandler = nil
+        if let proc = self.streamProcess, proc.isRunning {
+            proc.terminate()
+        }
+    }
+    
+    public override func setup() {
+        self.popup = false
+        self.preview = false
+        self.defaultInterval = 1
+    }
+    
+    public override func start() {
+        super.start()
+        self.ensureStreamRunning()
+    }
+    
+    public override func pause() {
+        self.stopStream(wait: false)
+        super.pause()
+    }
+    
+    public override func stop() {
+        self.stopStream(wait: false)
+        super.stop()
+    }
+    
+    public override func terminate() {
+        self.stopStream(wait: true)
+        super.terminate()
+    }
+    
+    public override func read() {
+        guard self.appTrackingEnabled else {
+            self.stopStream(wait: false)
+            return
+        }
+        
+        if !self.active {
+            self.readOneShotFallback()
+            return
+        }
+        
+        self.ensureStreamRunning()
+        
+        // Immediately reflect current store records when manually triggered (e.g., showDeletedApps toggle)
+        self.sampleQueue.async { [weak self] in
+            guard let self else { return }
+            let records = AppUsageStore.shared.getAllRecords()
+                .filter { self.showDeletedApps || !$0.isDeleted }
+                .sorted { $0.totalUsage > $1.totalUsage }
+            if !records.isEmpty {
+                self.callback(records)
+            }
+        }
+    }
+    
+    private func desiredPollIntervalSeconds() -> Int {
+        max(1, Int((self.interval ?? Double(self.defaultInterval)).rounded()))
+    }
+    
+    private func ensureStreamRunning() {
+        let pollInterval = self.desiredPollIntervalSeconds()
+        self.streamQueue.async { [weak self] in
+            guard let self, self.active, self.appTrackingEnabled else { return }
+            let now = Date()
+            let stalled = self.streamSampleIndex > 0 && now.timeIntervalSince(self.lastStreamSampleAt) > Double(max(10, pollInterval * 5))
+            if let proc = self.streamProcess, proc.isRunning, self.streamIntervalSeconds == pollInterval, !stalled {
+                return
+            }
+            self.startStreamLocked(pollInterval: pollInterval)
+        }
+    }
+    
+    private func stopStream(wait: Bool) {
+        let work: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.stopStreamLocked(wait: wait)
+        }
+        if wait {
+            self.streamQueue.sync(execute: work)
+        } else {
+            self.streamQueue.async(execute: work)
+        }
+    }
+    
+    private func stopStreamLocked(wait: Bool = false) {
+        self.streamFlushWorkItem?.cancel()
+        self.streamFlushWorkItem = nil
+        if let pipe = self.streamPipe {
+            pipe.fileHandleForReading.readabilityHandler = nil
+        }
+        if let proc = self.streamProcess, proc.isRunning {
+            proc.terminate()
+            if wait {
+                proc.waitUntilExit()
+            }
+        }
+        self.streamProcess = nil
+        self.streamPipe = nil
+        self.streamBuffer = ""
+        self.streamRows.removeAll(keepingCapacity: false)
+        self.streamSampleIndex = 0
+    }
+    
+    private func startStreamLocked(pollInterval: Int) {
+        self.stopStreamLocked()
+        
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
+        proc.arguments = [
+            "-P", "-d", "-s", "\(pollInterval)", "-L", "0", "-n",
+            "-t", "external", "-t", "undefined",
+            "-k", "time,interface,state,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win,tc_class,tc_mgt,cc_algo,P,C,R,W,arch"
+        ]
+        proc.environment = [
+            "NSUnbufferedIO": "YES",
+            "LC_ALL": "en_US.UTF-8"
+        ]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        
+        pipe.fileHandleForReading.readabilityHandler = { [weak self, weak proc] handle in
+            let data = handle.availableData
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                self?.streamQueue.async { [weak self, weak proc] in
+                    guard let self, let proc, self.streamProcess === proc else { return }
+                    self.streamFlushWorkItem?.cancel()
+                    self.streamFlushWorkItem = nil
+                    if !self.streamRows.isEmpty {
+                        let rows = self.streamRows
+                        let idx = self.streamSampleIndex
+                        self.streamRows.removeAll(keepingCapacity: true)
+                        self.emitStreamSampleLocked(rows: rows, sampleIndex: idx, pollInterval: pollInterval)
+                    }
+                    self.streamProcess = nil
+                    self.streamPipe = nil
+                }
+                return
+            }
+            guard let chunk = String(data: data, encoding: .utf8), !chunk.isEmpty else { return }
+            self?.streamQueue.async { [weak self, weak proc] in
+                guard let self, let proc, self.streamProcess === proc else { return }
+                self.consumeStreamChunkLocked(chunk, pollInterval: pollInterval)
+            }
+        }
+        
+        do {
+            try proc.run()
+            self.streamProcess = proc
+            self.streamPipe = pipe
+            self.streamIntervalSeconds = pollInterval
+            self.lastStreamSampleAt = Date()
+            self.streamSampleIndex = 0
+            self.streamBuffer = ""
+            self.streamRows.removeAll(keepingCapacity: true)
+        } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+        }
+    }
+    
+    private func consumeStreamChunkLocked(_ chunk: String, pollInterval: Int) {
+        self.streamBuffer.append(chunk)
+        while let nl = self.streamBuffer.firstIndex(of: "\n") {
+            let line = String(self.streamBuffer[..<nl]).trimmingCharacters(in: .newlines)
+            self.streamBuffer.removeSubrange(...nl)
+            if line.hasPrefix(",") {
+                self.streamFlushWorkItem?.cancel()
+                self.streamFlushWorkItem = nil
+                if !self.streamRows.isEmpty {
+                    let rows = self.streamRows
+                    let idx = self.streamSampleIndex
+                    self.streamRows.removeAll(keepingCapacity: true)
+                    self.emitStreamSampleLocked(rows: rows, sampleIndex: idx, pollInterval: pollInterval)
+                }
+                self.streamSampleIndex += 1
+            } else if !line.isEmpty {
+                self.streamRows.append(line)
+            }
+        }
+        
+        self.streamFlushWorkItem?.cancel()
+        if !self.streamRows.isEmpty {
+            let proc = self.streamProcess
+            let item = DispatchWorkItem { [weak self, weak proc] in
+                guard let self, let proc, self.streamProcess === proc else { return }
+                guard !self.streamRows.isEmpty else { return }
+                let rows = self.streamRows
+                let idx = self.streamSampleIndex
+                self.streamRows.removeAll(keepingCapacity: true)
+                self.emitStreamSampleLocked(rows: rows, sampleIndex: idx, pollInterval: pollInterval)
+            }
+            self.streamFlushWorkItem = item
+            self.streamQueue.asyncAfter(deadline: .now() + 0.09, execute: item)
+        }
+    }
+    
+    private func emitStreamSampleLocked(rows: [String], sampleIndex: Int, pollInterval: Int) {
+        self.lastStreamSampleAt = Date()
+        let activeIface = UsageReader.resolveActiveInterfaceID()
+        let hwSample = activeIface.isEmpty ? nil : UsageReader.interfaceByteCounters(for: activeIface)
+        let parsedRows = self.parseNettopLines(rows)
+        let rowCount = rows.count
+        let totalRowBytes = parsedRows.values.reduce(Int64(0)) { $0 + max(0, $1.download) + max(0, $1.upload) }
+        
+        self.sampleQueue.async { [weak self] in
+            guard let self, self.appTrackingEnabled else { return }
+            let now = Date()
+            if sampleIndex <= 1 {
+                self.lastReadTime = now
+                self.resetHardwareBaseline(interfaceID: activeIface, hwSample: hwSample)
+                // Pre-cache live PID attributions so processes that exit before sample #2 keep their app identity
+                for (pid, entry) in parsedRows where self.isProcessAlive(pid) {
+                    _ = self.resolveApp(pid: pid, fallbackName: entry.fallbackName)
+                }
+                return
+            }
+            
+            let previousRead = self.lastReadTime
+            let elapsed = max(0.5, previousRead.map { now.timeIntervalSince($0) } ?? Double(pollInterval))
+            self.lastReadTime = now
+            
+            let maxTickDelta = Int64(12_500_000_000 * elapsed) // 100 Gbps * elapsed guard
+            var appDeltas: [String: (name: String, upload: Int64, download: Int64, appURL: URL?)] = [:]
+            
+            for (pid, current) in parsedRows {
+                var deltaDownload = max(0, current.download)
+                var deltaUpload = max(0, current.upload)
+                if deltaDownload > maxTickDelta { deltaDownload = 0 }
+                if deltaUpload > maxTickDelta { deltaUpload = 0 }
+                
+                let alive = self.isProcessAlive(pid)
+                if deltaDownload == 0 && deltaUpload == 0 {
+                    if !alive {
+                        self.pidResolutionCache.removeValue(forKey: pid)
+                    }
+                    continue
+                }
+                
+                let resolved = self.resolveApp(pid: pid, fallbackName: current.fallbackName)
+                var entry = appDeltas[resolved.bundleID, default: (name: resolved.name, upload: 0, download: 0, appURL: resolved.appURL)]
+                entry.upload += deltaUpload
+                entry.download += deltaDownload
+                entry.name = resolved.name
+                if entry.appURL == nil { entry.appURL = resolved.appURL }
+                appDeltas[resolved.bundleID] = entry
+                
+                if !alive {
+                    self.pidResolutionCache.removeValue(forKey: pid)
+                }
+            }
+            
+            let hwDelta = self.consumeHardwareDelta(interfaceID: activeIface, hwSample: hwSample, maxTickDelta: maxTickDelta)
+            if Store.shared.string(key: "Network_reader", defaultValue: "interface") == "interface" {
+                Self.reconcileAppDeltas(
+                    &appDeltas,
+                    hwUpload: hwDelta.upload,
+                    hwDownload: hwDelta.download,
+                    creditUpload: &self.hwCreditUpload,
+                    creditDownload: &self.hwCreditDownload
+                )
+            }
+            
+            self.commitSampleDeltas(appDeltas, elapsed: elapsed, at: now)
+        }
+        
+        // Periodically compact persistent nettop's exited-PID table when row count grows large
+        if rowCount >= 600 || (rowCount >= 350 && totalRowBytes == 0) {
+            if self.active && self.appTrackingEnabled {
+                self.startStreamLocked(pollInterval: pollInterval)
+            }
+        }
+    }
+    
+    private func parseNettopLines(_ lines: [String]) -> [Int: (fallbackName: String, download: Int64, upload: Int64)] {
+        var result: [Int: (fallbackName: String, download: Int64, upload: Int64)] = [:]
+        for line in lines {
+            var comps = line.components(separatedBy: ",")
+            guard comps.count >= 3 else { continue }
+            if comps.last?.isEmpty == true { comps.removeLast() }
+            guard comps.count >= 3,
+                  let download = Int64(comps[comps.count - 2].trimmingCharacters(in: .whitespaces)),
+                  let upload = Int64(comps[comps.count - 1].trimmingCharacters(in: .whitespaces)) else { continue }
+            let procField = comps.dropLast(2).joined(separator: ",").trimmingCharacters(in: .whitespaces)
+            guard let dot = procField.lastIndex(of: "."),
+                  let pid = Int(procField[procField.index(after: dot)...]) else { continue }
+            let rawName = String(procField[..<dot])
+            result[pid] = (fallbackName: rawName.isEmpty ? "\(pid)" : rawName, download: download, upload: upload)
+        }
+        return result
+    }
+    
+    private func isProcessAlive(_ pid: Int) -> Bool {
+        guard pid > 0 else { return pid == 0 }
+        return kill(pid_t(pid), 0) == 0 || errno != ESRCH
+    }
+    
+    private func readOneShotFallback() {
+        guard let output = process(
+            path: "/usr/bin/nettop",
+            arguments: ["-P", "-L", "1", "-n", "-t", "external", "-t", "undefined", "-k", "time,interface,state,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win,tc_class,tc_mgt,cc_algo,P,C,R,W,arch"],
+            environment: [
+                "NSUnbufferedIO": "YES",
+                "LC_ALL": "en_US.UTF-8"
+            ],
+            timeout: 5
+        ) else { return }
+        
+        var lines: [String] = []
+        var firstLine = false
+        output.enumerateLines { line, _ in
+            if !firstLine {
+                firstLine = true
+                return
+            }
+            if !line.isEmpty { lines.append(line) }
+        }
+        let activeIface = UsageReader.resolveActiveInterfaceID()
+        let hwSample = activeIface.isEmpty ? nil : UsageReader.interfaceByteCounters(for: activeIface)
+        let currentCounters = self.parseNettopLines(lines)
+        
+        self.sampleQueue.async { [weak self] in
+            guard let self, self.appTrackingEnabled else { return }
+            let now = Date()
+            let previousRead = self.lastReadTime
+            let elapsed = max(0.5, previousRead.map { now.timeIntervalSince($0) } ?? Double(self.defaultInterval))
+            self.lastReadTime = now
+            
+            var appDeltas: [String: (name: String, upload: Int64, download: Int64, appURL: URL?)] = [:]
+            let maxTickDelta = Int64(12_500_000_000 * elapsed)
+            
+            for (pid, current) in currentCounters {
+                let resolved = self.resolveApp(pid: pid, fallbackName: current.fallbackName)
+                
+                var deltaDownload: Int64 = 0
+                var deltaUpload: Int64 = 0
+                if let prev = self.previous[pid], prev.bundleID == resolved.bundleID {
+                    deltaDownload = max(0, current.download - prev.download)
+                    deltaUpload = max(0, current.upload - prev.upload)
+                } else if let previousRead,
+                          let startedAt = self.processStartDate(for: pid),
+                          startedAt > previousRead {
+                    deltaDownload = max(0, current.download)
+                    deltaUpload = max(0, current.upload)
+                }
+                
+                if deltaDownload > maxTickDelta { deltaDownload = 0 }
+                if deltaUpload > maxTickDelta { deltaUpload = 0 }
+                
+                if deltaDownload > 0 || deltaUpload > 0 {
+                    var entry = appDeltas[resolved.bundleID, default: (name: resolved.name, upload: 0, download: 0, appURL: resolved.appURL)]
+                    entry.upload += deltaUpload
+                    entry.download += deltaDownload
+                    entry.name = resolved.name
+                    if entry.appURL == nil { entry.appURL = resolved.appURL }
+                    appDeltas[resolved.bundleID] = entry
+                }
+                
+                self.previous[pid] = (bundleID: resolved.bundleID, name: resolved.name, download: current.download, upload: current.upload)
+            }
+            
+            let activePIDs = Set(currentCounters.keys)
+            self.previous = self.previous.filter { activePIDs.contains($0.key) }
+            self.pidResolutionCache = self.pidResolutionCache.filter { activePIDs.contains($0.key) }
+            
+            if previousRead == nil {
+                self.resetHardwareBaseline(interfaceID: activeIface, hwSample: hwSample)
+            } else {
+                let hwDelta = self.consumeHardwareDelta(interfaceID: activeIface, hwSample: hwSample, maxTickDelta: maxTickDelta)
+                if Store.shared.string(key: "Network_reader", defaultValue: "interface") == "interface" {
+                    Self.reconcileAppDeltas(
+                        &appDeltas,
+                        hwUpload: hwDelta.upload,
+                        hwDownload: hwDelta.download,
+                        creditUpload: &self.hwCreditUpload,
+                        creditDownload: &self.hwCreditDownload
+                    )
+                }
+            }
+            
+            self.commitSampleDeltas(appDeltas, elapsed: elapsed, at: now)
+        }
+    }
+    
+    private func resetHardwareBaseline(interfaceID: String, hwSample: Bandwidth?) {
+        self.previousIfID = interfaceID
+        self.previousIfCounters = hwSample
+        self.hwCreditUpload = 0
+        self.hwCreditDownload = 0
+    }
+    
+    private func consumeHardwareDelta(interfaceID: String, hwSample: Bandwidth?, maxTickDelta: Int64) -> Bandwidth {
+        let interfaceChanged = interfaceID != self.previousIfID
+        self.previousIfID = interfaceID
+        if interfaceChanged {
+            self.hwCreditUpload = 0
+            self.hwCreditDownload = 0
+        }
+        
+        var delta = Bandwidth()
+        if !interfaceChanged, let prevIf = self.previousIfCounters, let hwSample {
+            if hwSample.upload >= prevIf.upload {
+                let dUp = hwSample.upload - prevIf.upload
+                if dUp <= maxTickDelta { delta.upload = dUp }
+            }
+            if hwSample.download >= prevIf.download {
+                let dDown = hwSample.download - prevIf.download
+                if dDown <= maxTickDelta { delta.download = dDown }
+            }
+        }
+        self.previousIfCounters = hwSample
+        return delta
+    }
+    
+    /// Reconciles per-app socket payload deltas with physical interface hardware counters (ISP/WAN byte accounting) via a zero-drift accumulator.
+    public static func reconcileAppDeltas(
+        _ appDeltas: inout [String: (name: String, upload: Int64, download: Int64, appURL: URL?)],
+        hwUpload: Int64,
+        hwDownload: Int64,
+        creditUpload: inout Int64,
+        creditDownload: inout Int64
+    ) {
+        let netUpload = appDeltas.values.reduce(Int64(0)) { $0 + $1.upload }
+        let netDownload = appDeltas.values.reduce(Int64(0)) { $0 + $1.download }
+        let debtFloor: Int64 = -10_485_760 // -10 MB cap when traffic uses another interface
+        
+        creditUpload = max(debtFloor, creditUpload + hwUpload - netUpload)
+        creditDownload = max(debtFloor, creditDownload + hwDownload - netDownload)
+        
+        let extraUpload = max(0, creditUpload)
+        if extraUpload > 0 {
+            creditUpload -= extraUpload
+            Self.distributeExtraBytes(
+                extraUpload,
+                into: &appDeltas,
+                weight: { $0.upload },
+                assign: { $0.upload += $1 }
+            )
+        }
+        
+        let extraDownload = max(0, creditDownload)
+        if extraDownload > 0 {
+            creditDownload -= extraDownload
+            let useUploadWeight = (netDownload == 0 && netUpload > 0) ||
+                (extraDownload > netDownload * 2 && netUpload > extraDownload * 2)
+            Self.distributeExtraBytes(
+                extraDownload,
+                into: &appDeltas,
+                weight: { useUploadWeight ? $0.upload : $0.download },
+                assign: { $0.download += $1 }
+            )
+        }
+    }
+    
+    private static func distributeExtraBytes(
+        _ extra: Int64,
+        into appDeltas: inout [String: (name: String, upload: Int64, download: Int64, appURL: URL?)],
+        weight: ((name: String, upload: Int64, download: Int64, appURL: URL?)) -> Int64,
+        assign: (inout (name: String, upload: Int64, download: Int64, appURL: URL?), Int64) -> Void
+    ) {
+        guard extra > 0 else { return }
+        let weighted = appDeltas.compactMap { (bundleID, entry) -> (bundleID: String, w: Int64)? in
+            let w = weight(entry)
+            return w > 0 ? (bundleID, w) : nil
+        }
+        let totalWeight = weighted.reduce(Int64(0)) { $0 + $1.w }
+        guard totalWeight > 0, !weighted.isEmpty else {
+            var macos = appDeltas["apple.system.macos", default: (
+                name: "macOS",
+                upload: 0,
+                download: 0,
+                appURL: URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
+            )]
+            assign(&macos, extra)
+            appDeltas["apple.system.macos"] = macos
+            return
+        }
+        
+        var allocated: Int64 = 0
+        var remainders: [(bundleID: String, rem: Double)] = []
+        remainders.reserveCapacity(weighted.count)
+        
+        for item in weighted {
+            let exact = (Double(extra) * Double(item.w)) / Double(totalWeight)
+            let whole = Int64(exact)
+            if whole > 0, var entry = appDeltas[item.bundleID] {
+                assign(&entry, whole)
+                appDeltas[item.bundleID] = entry
+                allocated += whole
+            }
+            remainders.append((item.bundleID, exact - Double(whole)))
+        }
+        
+        var leftover = extra - allocated
+        if leftover > 0 {
+            remainders.sort { $0.rem > $1.rem }
+            var idx = 0
+            while leftover > 0 && !remainders.isEmpty {
+                let bid = remainders[idx % remainders.count].bundleID
+                if var entry = appDeltas[bid] {
+                    assign(&entry, 1)
+                    appDeltas[bid] = entry
+                }
+                leftover -= 1
+                idx += 1
+            }
+        }
+    }
+    
+    private func commitSampleDeltas(_ appDeltas: [String: (name: String, upload: Int64, download: Int64, appURL: URL?)], elapsed: TimeInterval, at now: Date) {
+        var tickPayload: [String: (name: String, upload: Int64, download: Int64, liveUpload: Int64, liveDownload: Int64, iconData: Data?)] = [:]
+        for (bundleID, delta) in appDeltas {
+            let liveUp = Int64(Double(delta.upload) / elapsed)
+            let liveDown = Int64(Double(delta.download) / elapsed)
+            let iconData = self.getIconData(bundleID: bundleID, appURL: delta.appURL)
+            tickPayload[bundleID] = (
+                name: delta.name,
+                upload: delta.upload,
+                download: delta.download,
+                liveUpload: liveUp,
+                liveDownload: liveDown,
+                iconData: iconData
+            )
+        }
+        AppUsageStore.shared.recordTick(deltas: tickPayload, at: now)
+        
+        self.deletedCheckCounter += 1
+        if self.deletedCheckCounter >= 60 {
+            self.deletedCheckCounter = 0
+            AppUsageStore.shared.detectDeletedApps()
+        }
+        
+        let records = AppUsageStore.shared.getAllRecords()
+            .filter { self.showDeletedApps || !$0.isDeleted }
+            .sorted { $0.totalUsage > $1.totalUsage }
+        
+        self.callback(records)
+    }
+    
+    // MARK: - Process-to-App Resolution
+    
+    private func resolveApp(pid: Int, fallbackName: String) -> (bundleID: String, name: String, appURL: URL?) {
+        if let cached = self.pidResolutionCache[pid] {
+            return cached
+        }
+        
+        let resolved = self.computeAppResolution(pid: pid, fallbackName: fallbackName)
+        if self.isProcessAlive(pid) {
+            self.pidResolutionCache[pid] = resolved
+        }
+        return resolved
+    }
+    
+    private static let macOSDaemons: Set<String> = [
+        "mDNSResponder", "apsd", "syslogd", "sharingd", "rapportd",
+        "identityservice", "netbiosd", "syspolicyd", "airportd", "wifip2pd",
+        "ControlCenter", "replicatord", "cloudd", "nsurlsessiond", "trustd",
+        "wifianalyticsd", "symptomsd", "locationd", "timed", "softwareupdated",
+        "networkservicep", "symptomsd-diag", "com.apple.geod",
+        "AuthenticationServicesAgent", "AuthenticationSer"
+    ]
+    
+    private func computeAppResolution(pid: Int, fallbackName: String) -> (bundleID: String, name: String, appURL: URL?) {
+        // 1. Try direct executable path -> outermost .app bundle (merges Chrome Helpers, Electron Helpers, etc.)
+        if let execPath = self.executablePath(for: pid) {
+            if execPath.hasPrefix("/System/Library/Frameworks/") || execPath.hasPrefix("/System/Library/PrivateFrameworks/") {
+                if let parentApp = self.findOwningRunningApp(startingFrom: pid) {
+                    return self.runningAppResolution(parentApp, fallbackName: fallbackName)
+                }
+                if execPath.contains("WebKit") && fallbackName.hasPrefix("Safari") {
+                    let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Safari")
+                    return (bundleID: "com.apple.Safari", name: "Safari", appURL: url)
+                }
+                return (bundleID: "apple.system.macos", name: "macOS", appURL: URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app"))
+            }
+            
+            if let appBundle = self.outermostAppBundle(fromExecutablePath: execPath) {
+                return self.bundleResolution(appBundle, fallbackName: fallbackName)
+            }
+            
+            if let running = NSRunningApplication(processIdentifier: pid_t(pid)) {
+                return self.runningAppResolution(running, fallbackName: fallbackName)
+            }
+            
+            if let parentApp = self.findOwningRunningApp(startingFrom: pid) {
+                return self.runningAppResolution(parentApp, fallbackName: fallbackName)
+            }
+            
+            if execPath.hasPrefix("/usr/libexec/") || execPath.hasPrefix("/usr/sbin/") ||
+               execPath.hasPrefix("/System/Library/") || execPath.hasPrefix("/sbin/") {
+                return (bundleID: "apple.system.macos", name: "macOS", appURL: URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app"))
+            }
+            
+            let binaryName = URL(fileURLWithPath: execPath).lastPathComponent
+            if Self.macOSDaemons.contains(binaryName) {
+                return (bundleID: "apple.system.macos", name: "macOS", appURL: URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app"))
+            }
+            return (bundleID: "pid.\(binaryName)", name: binaryName, appURL: URL(fileURLWithPath: execPath))
+        }
+        
+        // 2. Fallback when proc_pidpath cannot inspect (Hardened/XPC/root processes like Safari Networking, Chrome Helper, mDNSResponder)
+        if let running = NSRunningApplication(processIdentifier: pid_t(pid)) {
+            if let rBid = running.bundleIdentifier {
+                if rBid.hasPrefix("com.apple.AuthenticationServices") {
+                    return (bundleID: "apple.system.macos", name: "macOS", appURL: URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app"))
+                }
+                if rBid == "com.apple.WebKit.Networking" || rBid == "com.apple.Safari.Networking" || running.localizedName == "Safari Networking" {
+                    let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Safari")
+                    return (bundleID: "com.apple.Safari", name: "Safari", appURL: url)
+                }
+            }
+            return self.runningAppResolution(running, fallbackName: fallbackName)
+        }
+        
+        if let parentApp = self.findOwningRunningApp(startingFrom: pid) {
+            return self.runningAppResolution(parentApp, fallbackName: fallbackName)
+        }
+        
+        if Self.macOSDaemons.contains(fallbackName) || fallbackName.hasPrefix("AuthenticationSer") {
+            return (bundleID: "apple.system.macos", name: "macOS", appURL: URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app"))
+        }
+        
+        if fallbackName.hasPrefix("Safari") {
+            let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Safari")
+            return (bundleID: "com.apple.Safari", name: "Safari", appURL: url)
+        }
+        
+        // 3. Match truncated helper process names (e.g. "Google Chrome H", "Discord Helper", "Antigravity Hel") against running GUI apps
+        let lowerFallback = fallbackName.lowercased()
+        for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier != nil {
+            guard let appName = app.localizedName, !appName.isEmpty else { continue }
+            let lowerApp = appName.lowercased()
+            if lowerFallback == lowerApp ||
+               lowerFallback.hasPrefix(lowerApp) ||
+               (lowerFallback.count >= 6 && lowerApp.hasPrefix(lowerFallback.replacingOccurrences(of: " h", with: ""))) {
+                return self.runningAppResolution(app, fallbackName: appName)
+            }
+        }
+        
+        return (bundleID: "pid.\(fallbackName)", name: fallbackName, appURL: nil)
+    }
+    
+    private func bundleResolution(_ bundle: Bundle, fallbackName: String) -> (bundleID: String, name: String, appURL: URL?) {
+        let name = (bundle.infoDictionary?["CFBundleDisplayName"] as? String)
+            ?? (bundle.infoDictionary?["CFBundleName"] as? String)
+            ?? bundle.bundleURL.deletingPathExtension().lastPathComponent
+        let bid = bundle.bundleIdentifier ?? "app.\(name)"
+        return (bundleID: bid, name: name, appURL: bundle.bundleURL)
+    }
+    
+    private func runningAppResolution(_ app: NSRunningApplication, fallbackName: String) -> (bundleID: String, name: String, appURL: URL?) {
+        if let url = app.bundleURL, let outer = self.outermostAppBundle(fromExecutablePath: url.path + "/Contents/MacOS/x") {
+            return self.bundleResolution(outer, fallbackName: app.localizedName ?? fallbackName)
+        }
+        let name = app.localizedName ?? fallbackName
+        return (bundleID: app.bundleIdentifier ?? "pid.\(name)", name: name, appURL: app.bundleURL)
+    }
+    
+    private func executablePath(for pid: Int) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let ret = proc_pidpath(Int32(pid), &buffer, UInt32(buffer.count))
+        guard ret > 0 else { return nil }
+        return String(cString: buffer)
+    }
+    
+    private func bsdInfo(for pid: Int) -> proc_bsdinfo? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let ret = proc_pidinfo(Int32(pid), PROC_PIDTBSDINFO, 0, &info, size)
+        return ret == size ? info : nil
+    }
+    
+    private func parentPID(of pid: Int) -> Int? {
+        self.bsdInfo(for: pid).map { Int($0.pbi_ppid) }
+    }
+    
+    private func processStartDate(for pid: Int) -> Date? {
+        guard let info = self.bsdInfo(for: pid), info.pbi_start_tvsec > 0 else { return nil }
+        return Date(timeIntervalSince1970: Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1_000_000.0)
+    }
+    
+    private func findOwningRunningApp(startingFrom pid: Int) -> NSRunningApplication? {
+        var current = pid
+        var depth = 0
+        while depth < 8 {
+            guard let ppid = self.parentPID(of: current), ppid > 1, ppid != current else { break }
+            if let app = NSRunningApplication(processIdentifier: pid_t(ppid)), app.bundleIdentifier != nil {
+                return app
+            }
+            current = ppid
+            depth += 1
+        }
+        return nil
+    }
+    
+    private func outermostAppBundle(fromExecutablePath path: String) -> Bundle? {
+        let components = (path as NSString).pathComponents
+        // Find the first `.app` component (outermost .app)
+        guard let idx = components.firstIndex(where: { $0.hasSuffix(".app") }) else { return nil }
+        let bundlePath = NSString.path(withComponents: Array(components[0...idx]))
+        return Bundle(path: bundlePath)
+    }
+    
+    private func getIconData(bundleID: String, appURL: URL?) -> Data? {
+        if let cached = self.iconCache.object(forKey: bundleID as NSString) {
+            return cached as Data
+        }
+        
+        let iconURL: URL?
+        if bundleID == "apple.system.macos" {
+            iconURL = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
+        } else if let appURL {
+            iconURL = appURL
+        } else if !bundleID.hasPrefix("pid.") {
+            iconURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+        } else {
+            iconURL = nil
+        }
+        
+        guard let url = iconURL else { return nil }
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        
+        let size = NSSize(width: 32, height: 32)
+        let resized = NSImage(size: size)
+        resized.lockFocus()
+        icon.draw(in: NSRect(origin: .zero, size: size))
+        resized.unlockFocus()
+        
+        guard let tiff = resized.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff),
+              let pngData = bitmap.representation(using: .png, properties: [:]) else { return nil }
+        
+        self.iconCache.setObject(pngData as NSData, forKey: bundleID as NSString)
+        return pngData
     }
 }
 

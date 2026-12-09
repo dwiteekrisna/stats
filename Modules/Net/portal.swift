@@ -21,8 +21,12 @@ public class Portal: PortalWrapper {
     
     private var publicIPField: NSTextField? = nil
     private var localIPField: NSTextField? = nil
+    private var topAppsLabelField: NSTextField? = nil
+    private var topAppsField: NSTextField? = nil
     
     private var publicIPView: NSView? = nil
+    private var topAppsView: NSView? = nil
+    private var observers: [NSObjectProtocol] = []
     
     private var base: DataSizeBase {
         DataSizeBase(rawValue: Store.shared.string(key: "\(self.name)_base", defaultValue: "byte")) ?? .byte
@@ -47,6 +51,12 @@ public class Portal: PortalWrapper {
     }
     private var emojiCCState: Bool {
         Store.shared.bool(key: "\(self.name)_emojiCC", defaultValue: true)
+    }
+    private var appTrackingEnabled: Bool {
+        Store.shared.bool(key: "\(self.name)_appTrackingEnabled", defaultValue: true)
+    }
+    private var showDeletedApps: Bool {
+        Store.shared.bool(key: "\(self.name)_showDeletedApps", defaultValue: true)
     }
     
     private var downloadColor: NSColor {
@@ -90,6 +100,18 @@ public class Portal: PortalWrapper {
         
         self.body.addArrangedSubview(top)
         self.body.addArrangedSubview(bottom)
+        
+        self.observers.append(NotificationCenter.default.addObserver(forName: .appUsageMidnightReset, object: nil, queue: .main) { [weak self] _ in
+            self?.appUsageUpdated()
+        })
+        self.observers.append(NotificationCenter.default.addObserver(forName: .appUsageRangeChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.appUsageUpdated()
+        })
+        self.appUsageUpdated()
+    }
+    
+    deinit {
+        self.observers.forEach { NotificationCenter.default.removeObserver($0) }
     }
     
     private func chartView() -> NSView {
@@ -144,7 +166,43 @@ public class Portal: PortalWrapper {
         self.publicIPView = publicIP.2
         self.publicIPView?.isHidden = !self.publicIPState
         
+        let topApps = portalRow(view, title: "\(localizedString("Top Apps (24h)")):", value: localizedString("None"))
+        self.topAppsLabelField = topApps.0
+        self.topAppsField = topApps.1
+        self.topAppsView = topApps.2
+        self.topAppsView?.isHidden = !self.appTrackingEnabled
+        
         return view
+    }
+    
+    public func appUsageUpdated() {
+        let enabled = self.appTrackingEnabled
+        let includeDeleted = self.showDeletedApps
+        let raw = Store.shared.string(key: "Network_popupSummaryRange", defaultValue: NetworkTimeRange.last24h.rawValue)
+        let savedRange = NetworkTimeRange(rawValue: raw) ?? .last24h
+        let range = NetworkTimeRange.summaryRanges.contains(savedRange) ? savedRange : .last24h
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let summary: String
+            if enabled {
+                let top = AppUsageStore.shared.getUsage(range: range, includeDeleted: includeDeleted).prefix(3)
+                if top.isEmpty {
+                    summary = localizedString("None")
+                } else {
+                    summary = top.map { "\($0.record.name): \(Units(bytes: $0.rangeTotal).getReadableMemory())" }.joined(separator: "  ")
+                }
+            } else {
+                summary = ""
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.topAppsView?.isHidden = !enabled
+                if enabled {
+                    self.topAppsLabelField?.stringValue = "\(localizedString("Top Apps")) (\(range.shortLabel)):"
+                    self.topAppsField?.stringValue = summary
+                    self.topAppsField?.toolTip = summary
+                }
+            }
+        }
     }
     
     public func usageCallback(_ value: Network_Usage) {

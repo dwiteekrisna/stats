@@ -23,11 +23,11 @@ class ApplicationSettings: NSStackView {
     }
     
     private var combinedModulesState: Bool {
-        get { Store.shared.bool(key: "CombinedModules", defaultValue: false) }
+        get { Store.shared.bool(key: "CombinedModules", defaultValue: true) }
         set { Store.shared.set(key: "CombinedModules", value: newValue) }
     }
     private var combinedModulesSpacing: String {
-        get { Store.shared.string(key: "CombinedModules_spacing", defaultValue: "none") }
+        get { Store.shared.string(key: "CombinedModules_spacing", defaultValue: "8") }
         set { Store.shared.set(key: "CombinedModules_spacing", value: newValue) }
     }
     private var combinedModulesSeparator: Bool {
@@ -35,7 +35,7 @@ class ApplicationSettings: NSStackView {
         set { Store.shared.set(key: "CombinedModules_separator", value: newValue) }
     }
     private var combinedModulesPopup: Bool {
-        get { Store.shared.bool(key: "CombinedModules_popup", defaultValue: true) }
+        get { Store.shared.bool(key: "CombinedModules_popup", defaultValue: false) }
         set { Store.shared.set(key: "CombinedModules_popup", value: newValue) }
     }
     private var combinedModulesAlternateDetails: Bool {

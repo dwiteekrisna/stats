@@ -147,6 +147,7 @@ public class Network: Module {
     
     private var usageReader: UsageReader? = nil
     private var processReader: ProcessReader? = nil
+    private var appNetworkReader: AppNetworkReader? = nil
     private var connectivityReader: ConnectivityReader? = nil
     
     private let ipUpdater = NSBackgroundActivityScheduler(identifier: "eu.exelban.Stats.Network.IP")
@@ -174,7 +175,7 @@ public class Network: Module {
     public init() {
         self.settingsView = Settings(.network)
         self.popupView = Popup(.network)
-        self.portalView = Portal(.network, height: 90)
+        self.portalView = Portal(.network, height: 112)
         self.notificationsView = Notifications(.network)
         self.previewView = Preview(.network)
         
@@ -203,6 +204,15 @@ public class Network: Module {
                 self?.previewView.processCallback(list)
             }
         }
+        self.appNetworkReader = AppNetworkReader(.network) { [weak self] _ in
+            guard let self, self.enabled else { return }
+            self.popupView.appUsageUpdated()
+            self.previewView.appUsageUpdated()
+            self.portalView.appUsageUpdated()
+            DispatchQueue.main.async {
+                NetworkMonitorWindowController.shared.refreshIfVisible()
+            }
+        }
         self.connectivityReader = ConnectivityReader(.network) { [weak self] value in
             self?.connectivityCallback(value)
         }
@@ -213,6 +223,18 @@ public class Network: Module {
             self.previewView.numberOfProcessesUpdated()
             DispatchQueue.global(qos: .background).async { [weak self] in
                 self?.processReader?.read()
+            }
+        }
+        self.settingsView.appUsageSettingsChanged = { [weak self] in
+            guard let self else { return }
+            self.popupView.appUsageSettingsUpdated()
+            self.previewView.appUsageUpdated()
+            self.portalView.appUsageUpdated()
+            DispatchQueue.main.async {
+                NetworkMonitorWindowController.shared.refreshIfVisible()
+            }
+            DispatchQueue.global(qos: .background).async { [weak self] in
+                self?.appNetworkReader?.read()
             }
         }
         
@@ -236,10 +258,14 @@ public class Network: Module {
             self?.setIPUpdater()
         }
         
-        self.setReaders([self.usageReader, self.processReader, self.connectivityReader])
+        self.setReaders([self.usageReader, self.processReader, self.appNetworkReader, self.connectivityReader])
         
         self.setIPUpdater()
         self.setUsageReset()
+    }
+    
+    public override func willTerminate() {
+        AppUsageStore.shared.flush()
     }
     
     public override func isAvailable() -> Bool {
@@ -322,12 +348,18 @@ public class Network: Module {
                         replacement = localizedString(value.status ? "Online" : "Offline")
                     case "$upload":
                         switch pair.value {
-                        case "total": replacement = Units(bytes: value.total.upload).getReadableMemory()
+                        case "total":
+                            let tracked = Store.shared.bool(key: "\(self.config.name)_appTrackingEnabled", defaultValue: true)
+                            let bytes = tracked ? AppUsageStore.shared.syncedTotalUsage(preferAppRange: true).upload : value.total.upload
+                            replacement = Units(bytes: bytes).getReadableMemory()
                         default: replacement = Units(bytes: value.bandwidth.upload).getReadableMemory()
                         }
                     case "$download":
                         switch pair.value {
-                        case "total": replacement = Units(bytes: value.total.download).getReadableMemory()
+                        case "total":
+                            let tracked = Store.shared.bool(key: "\(self.config.name)_appTrackingEnabled", defaultValue: true)
+                            let bytes = tracked ? AppUsageStore.shared.syncedTotalUsage(preferAppRange: true).download : value.total.download
+                            replacement = Units(bytes: bytes).getReadableMemory()
                         default: replacement = Units(bytes: value.bandwidth.download).getReadableMemory()
                         }
                     case "$type":

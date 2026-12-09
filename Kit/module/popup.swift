@@ -241,7 +241,10 @@ internal class PopupViewController: NSViewController {
 
 internal class PopupView: NSView {
     private var view: Popup_p? = nil
+    private let module: ModuleType
     
+    private var glassBackground: NSView? = nil
+    private var glassContentWrapper: NSView? = nil
     private var foreground: NSVisualEffectView
     private var background: NSView
     
@@ -255,6 +258,7 @@ internal class PopupView: NSView {
     private var containerHeight: CGFloat?
     
     init(frame: NSRect, module: ModuleType) {
+        self.module = module
         self.header = HeaderView(frame: NSRect(
             x: 0,
             y: frame.height - Constants.Popup.headerHeight,
@@ -292,9 +296,27 @@ internal class PopupView: NSView {
         self.body.autohidesScrollers = true
         self.body.horizontalScrollElasticity = .none
         
-        self.addSubview(self.foreground, positioned: .below, relativeTo: .none)
-        self.addSubview(self.header)
-        self.addSubview(self.body)
+        if module == .network, #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: frame)
+            glass.style = .regular
+            glass.cornerRadius = 22
+            glass.tintColor = self.isDarkMode ? NSColor(srgbRed: 0.07, green: 0.07, blue: 0.10, alpha: 0.45) : nil
+            glass.autoresizingMask = [.width, .height]
+            
+            let wrapper = NSView(frame: frame)
+            wrapper.autoresizingMask = [.width, .height]
+            wrapper.addSubview(self.header)
+            wrapper.addSubview(self.body)
+            glass.contentView = wrapper
+            
+            self.glassBackground = glass
+            self.glassContentWrapper = wrapper
+            self.addSubview(glass)
+        } else {
+            self.addSubview(self.foreground, positioned: .below, relativeTo: .none)
+            self.addSubview(self.header)
+            self.addSubview(self.body)
+        }
     }
     
     required init?(coder: NSCoder) {
@@ -302,6 +324,11 @@ internal class PopupView: NSView {
     }
     
     override func updateLayer() {
+        if #available(macOS 26.0, *), let glass = self.glassBackground as? NSGlassEffectView {
+            glass.tintColor = self.isDarkMode ? NSColor(srgbRed: 0.07, green: 0.07, blue: 0.10, alpha: 0.45) : nil
+            return
+        }
+        guard self.glassBackground == nil else { return }
         self.background.layer?.backgroundColor = self.isDarkMode ? .clear : NSColor.white.cgColor
     }
     
@@ -325,9 +352,12 @@ internal class PopupView: NSView {
         }
         
         self.setFrameSize(size)
+        self.glassBackground?.setFrameSize(size)
+        self.glassContentWrapper?.setFrameSize(size)
         self.foreground.setFrameSize(size)
         self.background.setFrameSize(size)
         self.resizeBody(size, scrollVisible: isScrollVisible)
+        self.header.setFrameSize(NSSize(width: size.width, height: Constants.Popup.headerHeight))
         self.header.setFrameOrigin(NSPoint(x: 0, y: size.height - Constants.Popup.headerHeight))
         
         if let view = view {
@@ -386,9 +416,12 @@ internal class PopupView: NSView {
         }
         
         self.window?.setContentSize(windowSize)
+        self.glassBackground?.setFrameSize(windowSize)
+        self.glassContentWrapper?.setFrameSize(windowSize)
         self.foreground.setFrameSize(windowSize)
         self.background.setFrameSize(windowSize)
         self.resizeBody(windowSize, scrollVisible: isScrollVisible)
+        self.header.setFrameSize(NSSize(width: windowSize.width, height: Constants.Popup.headerHeight))
         self.header.setFrameOrigin(NSPoint(
             x: self.header.frame.origin.x,
             y: self.body.frame.height + (Constants.Popup.margins*2)
@@ -418,6 +451,8 @@ internal class PopupView: NSView {
 internal class HeaderView: NSStackView {
     private var titleView: NSTextField? = nil
     private var activityButton: NSButton?
+    private var settingsButton: NSButton?
+    private var dividerLayer: CALayer?
     private var dragStart: NSEvent?
     
     private var title: String = ""
@@ -426,12 +461,78 @@ internal class HeaderView: NSStackView {
     private let calendar: URL?
     private var module: ModuleType
     
+    override var wantsUpdateLayer: Bool { self.module == .network }
+    
     init(frame: NSRect, module: ModuleType) {
         self.module = module
         self.activityMonitor = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.ActivityMonitor")
         self.calendar = URL(fileURLWithPath: "/System/Applications/Calendar.app")
         
         super.init(frame: CGRect(x: frame.origin.x, y: frame.origin.y, width: frame.width, height: frame.height))
+        
+        if module == .network {
+            self.wantsLayer = true
+            let activity = NSButton()
+            activity.bezelStyle = .regularSquare
+            activity.isBordered = false
+            activity.imageScaling = .scaleProportionallyDown
+            activity.contentTintColor = .labelColor
+            activity.target = self
+            activity.focusRingType = .none
+            activity.wantsLayer = true
+            activity.layer?.cornerRadius = 8
+            activity.layer?.borderWidth = 0.75
+            activity.translatesAutoresizingMaskIntoConstraints = false
+            self.activityButton = activity
+            self.setupActionButton()
+            
+            let title = NSTextField(labelWithString: "")
+            title.alignment = .center
+            title.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+            title.textColor = .labelColor
+            title.translatesAutoresizingMaskIntoConstraints = false
+            self.titleView = title
+            
+            let settings = NSButton()
+            settings.bezelStyle = .regularSquare
+            settings.isBordered = false
+            settings.imageScaling = .scaleProportionallyDown
+            settings.image = iconFromSymbol(name: "command", scale: .medium)
+            settings.contentTintColor = .secondaryLabelColor
+            settings.action = #selector(self.openSettings)
+            settings.target = self
+            settings.toolTip = localizedString("Open module")
+            settings.focusRingType = .none
+            settings.wantsLayer = true
+            settings.layer?.cornerRadius = 8
+            settings.layer?.borderWidth = 0.75
+            settings.translatesAutoresizingMaskIntoConstraints = false
+            self.settingsButton = settings
+            
+            self.addSubview(activity)
+            self.addSubview(title)
+            self.addSubview(settings)
+            
+            let divider = CALayer()
+            self.layer?.addSublayer(divider)
+            self.dividerLayer = divider
+            
+            NSLayoutConstraint.activate([
+                activity.leadingAnchor.constraint(equalTo: self.leadingAnchor, constant: 12),
+                activity.centerYAnchor.constraint(equalTo: self.centerYAnchor),
+                activity.widthAnchor.constraint(equalToConstant: 28),
+                activity.heightAnchor.constraint(equalToConstant: 28),
+                
+                title.centerXAnchor.constraint(equalTo: self.centerXAnchor),
+                title.centerYAnchor.constraint(equalTo: self.centerYAnchor),
+                
+                settings.trailingAnchor.constraint(equalTo: self.trailingAnchor, constant: -12),
+                settings.centerYAnchor.constraint(equalTo: self.centerYAnchor),
+                settings.widthAnchor.constraint(equalToConstant: 28),
+                settings.heightAnchor.constraint(equalToConstant: 28)
+            ])
+            return
+        }
         
         self.orientation = .horizontal
         self.distribution = .gravityAreas
@@ -486,6 +587,27 @@ internal class HeaderView: NSStackView {
                 equalToConstant: self.frame.width - activity.intrinsicContentSize.width - settings.intrinsicContentSize.width
             )
         ])
+    }
+    
+    override func layout() {
+        super.layout()
+        if let divider = self.dividerLayer {
+            divider.frame = CGRect(x: 12, y: 0, width: max(0, self.bounds.width - 24), height: 0.75)
+        }
+    }
+    
+    override func updateLayer() {
+        guard self.module == .network else { return }
+        self.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = self.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let bg = (isDark ? NSColor.white.withAlphaComponent(0.06) : NSColor.black.withAlphaComponent(0.05)).cgColor
+            let border = (isDark ? NSColor.white.withAlphaComponent(0.10) : NSColor.black.withAlphaComponent(0.09)).cgColor
+            self.activityButton?.layer?.backgroundColor = bg
+            self.activityButton?.layer?.borderColor = border
+            self.settingsButton?.layer?.backgroundColor = bg
+            self.settingsButton?.layer?.borderColor = border
+            self.dividerLayer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.08)).cgColor
+        }
     }
     
     required init?(coder: NSCoder) {

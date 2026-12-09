@@ -75,8 +75,15 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
     private var speedUnitValue: String = NetworkSpeedUnitAuto
     private var textValue: String = "$addr.public - $status"
     
+    private var appTrackingEnabled: Bool = true
+    private var appUsageCount: Int = 8
+    private var showDeletedApps: Bool = true
+    private var appRetentionDays: Int = 365
+    private var showBandwidthBars: Bool = true
+    
     public var callback: (() -> Void) = {}
     public var callbackWhenUpdateNumberOfProcesses: (() -> Void) = {}
+    public var appUsageSettingsChanged: (() -> Void) = {}
     public var usageResetCallback: (() -> Void) = {}
     public var connectivityHostCallback: ((_ newState: Bool) -> Void) = { _ in }
     public var setInterval: ((_ value: Int) -> Void) = {_ in }
@@ -84,6 +91,7 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
     
     private let title: String
     private var section: PreferencesSection? = nil
+    private var appUsageSection: PreferencesSection? = nil
     private var widgetThresholdSection: PreferencesSection? = nil
     private let textWidgetHelpPanel: HelpHUD = HelpHUD(textWidgetHelp)
     
@@ -116,6 +124,11 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
         self.baseValue = Store.shared.string(key: "\(self.title)_base", defaultValue: self.baseValue)
         self.speedUnitValue = networkSpeedUnit(from: Store.shared.string(key: "\(self.title)_speedUnit", defaultValue: self.speedUnitValue)).key
         self.textValue = Store.shared.string(key: "\(self.title)_textWidgetValue", defaultValue: self.textValue)
+        self.appTrackingEnabled = Store.shared.bool(key: "\(self.title)_appTrackingEnabled", defaultValue: self.appTrackingEnabled)
+        self.appUsageCount = Store.shared.int(key: "\(self.title)_appUsageCount", defaultValue: self.appUsageCount)
+        self.showDeletedApps = Store.shared.bool(key: "\(self.title)_showDeletedApps", defaultValue: self.showDeletedApps)
+        self.appRetentionDays = Store.shared.int(key: "\(self.title)_appRetentionDays", defaultValue: self.appRetentionDays)
+        self.showBandwidthBars = Store.shared.bool(key: "\(self.title)_showBandwidthBars", defaultValue: self.showBandwidthBars)
         
         super.init(frame: NSRect.zero)
         self.orientation = .vertical
@@ -260,6 +273,44 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
                 }
             ]))
         }
+        
+        let retentionItems: [KeyValue_t] = [
+            KeyValue_t(key: "7", value: localizedString("7 days")),
+            KeyValue_t(key: "30", value: localizedString("1 month")),
+            KeyValue_t(key: "90", value: localizedString("3 months")),
+            KeyValue_t(key: "180", value: localizedString("6 months")),
+            KeyValue_t(key: "365", value: localizedString("1 year"))
+        ]
+        
+        let appSection = PreferencesSection([
+            PreferencesRow(localizedString("Track per-app usage"), component: self.switchView(
+                action: #selector(self.toggleAppTracking),
+                state: self.appTrackingEnabled
+            )),
+            PreferencesRow(localizedString("Number of apps to show"), component: self.selectView(
+                action: #selector(self.changeAppUsageCount),
+                items: [5, 8, 10, 15, 20].map { KeyValue_t(key: "\($0)", value: "\($0)") },
+                selected: "\(self.appUsageCount)"
+            )),
+            PreferencesRow(localizedString("Show deleted apps"), component: self.switchView(
+                action: #selector(self.toggleShowDeletedApps),
+                state: self.showDeletedApps
+            )),
+            PreferencesRow(localizedString("Data retention"), component: self.selectView(
+                action: #selector(self.changeAppRetentionDays),
+                items: retentionItems,
+                selected: "\(self.appRetentionDays)"
+            )),
+            PreferencesRow(localizedString("Show bandwidth bars"), component: self.switchView(
+                action: #selector(self.toggleShowBandwidthBars),
+                state: self.showBandwidthBars
+            ))
+        ])
+        for rowIdx in 1...4 {
+            appSection.setRowVisibility(rowIdx, newState: self.appTrackingEnabled)
+        }
+        self.addArrangedSubview(appSection)
+        self.appUsageSection = appSection
     }
     
     private func inputField(id: String, value: String, placeholder: String) -> NSTextField {
@@ -387,5 +438,39 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
         if self.connectivityMode == .http {
             self.connectivityHostField?.stringValue = self.connectivityHTTPHost
         }
+    }
+    
+    // MARK: - App Usage Tracking Actions
+    
+    @objc private func toggleAppTracking(_ sender: NSControl) {
+        self.appTrackingEnabled = controlState(sender)
+        Store.shared.set(key: "\(self.title)_appTrackingEnabled", value: self.appTrackingEnabled)
+        for rowIdx in 1...4 {
+            self.appUsageSection?.setRowVisibility(rowIdx, newState: self.appTrackingEnabled)
+        }
+        self.appUsageSettingsChanged()
+    }
+    @objc private func changeAppUsageCount(_ sender: NSMenuItem) {
+        guard let value = Int(sender.title) else { return }
+        self.appUsageCount = value
+        Store.shared.set(key: "\(self.title)_appUsageCount", value: value)
+        self.appUsageSettingsChanged()
+    }
+    @objc private func toggleShowDeletedApps(_ sender: NSControl) {
+        self.showDeletedApps = controlState(sender)
+        Store.shared.set(key: "\(self.title)_showDeletedApps", value: self.showDeletedApps)
+        self.appUsageSettingsChanged()
+    }
+    @objc private func changeAppRetentionDays(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String, let days = Int(key) else { return }
+        self.appRetentionDays = days
+        Store.shared.set(key: "\(self.title)_appRetentionDays", value: days)
+        AppUsageStore.shared.pruneOldData()
+        self.appUsageSettingsChanged()
+    }
+    @objc private func toggleShowBandwidthBars(_ sender: NSControl) {
+        self.showBandwidthBars = controlState(sender)
+        Store.shared.set(key: "\(self.title)_showBandwidthBars", value: self.showBandwidthBars)
+        self.appUsageSettingsChanged()
     }
 }

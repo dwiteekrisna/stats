@@ -269,6 +269,17 @@ public class SWidget {
     private var menuBarItem: NSStatusItem? = nil
     private var originX: CGFloat
     
+    public var statusBarID: String { "\(self.module)_\(self.type.rawValue)" }
+    public var hasMenuBarItem: Bool { self.menuBarItem != nil }
+    public var menuBarItemOrigin: (x: CGFloat, screen: NSScreen?)? {
+        guard let window = self.menuBarItem?.button?.window else { return nil }
+        return (window.frame.origin.x, window.screen)
+    }
+    public var menuBarItemFrame: (x: CGFloat, maxX: CGFloat, width: CGFloat, screen: NSScreen?)? {
+        guard let window = self.menuBarItem?.button?.window else { return nil }
+        return (window.frame.origin.x, window.frame.maxX, window.frame.width, window.screen)
+    }
+    
     public init(_ type: widget_t, defaultWidget: widget_t, module: String, item: widget_p, image: @autoclosure @escaping () -> NSImage) {
         self.type = type
         self.module = module
@@ -321,40 +332,54 @@ public class SWidget {
         NotificationCenter.default.post(name: .toggleWidget, object: nil, userInfo: ["module": self.module])
     }
     
+    private func runOnMain(_ block: @escaping () -> Void) {
+        if Thread.isMainThread {
+            block()
+        } else {
+            DispatchQueue.main.async(execute: block)
+        }
+    }
+    
     public func setMenuBarItem(state: Bool) {
+        let id = "\(self.module)_\(self.type.rawValue)"
+        let preservePosition = self.keepMenuBarPosition || Store.shared.bool(key: "CombinedModules", defaultValue: true)
+        
         if state {
-            DispatchQueue.main.async(execute: {
+            self.runOnMain {
                 guard self.menuBarItem == nil else { return }
-                restoreNSStatusItemPosition(id: "\(self.module)_\(self.type.rawValue)")
-                self.menuBarItem = NSStatusBar.system.statusItem(withLength: self.item.frame.width)
-                DispatchQueue.main.async(execute: {
-                    self.menuBarItem?.autosaveName = "\(self.module)_\(self.type.rawValue)"
-                })
+                if preservePosition {
+                    restoreNSStatusItemPosition(id: id)
+                }
+                let item = NSStatusBar.system.statusItem(withLength: self.item.frame.width)
+                self.menuBarItem = item
                 if self.item.frame.origin.x != self.originX {
                     self.item.setFrameOrigin(NSPoint(x: self.originX, y: self.item.frame.origin.y))
                 }
-                self.menuBarItem?.button?.addSubview(self.item)
-                self.menuBarItem?.button?.image = NSImage()
-                self.menuBarItem?.button?.toolTip = "\(localizedString(self.module)): \(self.type.name())"
+                item.button?.addSubview(self.item)
+                item.button?.image = NSImage()
+                item.button?.toolTip = "\(localizedString(self.module)): \(self.type.name())"
                 
-                if let item = self.menuBarItem, !item.isVisible {
-                    self.menuBarItem?.isVisible = true
+                if !item.isVisible {
+                    item.isVisible = true
                 }
                 
-                self.menuBarItem?.button?.target = self
-                self.menuBarItem?.button?.action = #selector(self.togglePopup)
-                self.menuBarItem?.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
-            })
+                item.button?.target = self
+                item.button?.action = #selector(self.togglePopup)
+                item.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+                item.autosaveName = id
+            }
         } else {
-            let preservePosition = self.keepMenuBarPosition || Store.shared.bool(key: "CombinedModules", defaultValue: false)
-            DispatchQueue.main.async(execute: {
+            self.runOnMain {
                 guard let item = self.menuBarItem else { return }
                 if preservePosition {
-                    saveNSStatusItemPosition(id: "\(self.module)_\(self.type.rawValue)")
+                    saveNSStatusItemPosition(id: id)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: "NSStatusItem Preferred Position \(id)")
+                    Store.shared.remove("NSStatusItem Restore Position \(id)")
                 }
                 NSStatusBar.system.removeStatusItem(item)
                 self.menuBarItem = nil
-            })
+            }
         }
     }
     
@@ -379,7 +404,7 @@ public class MenuBar {
     private var queue: DispatchQueue
     
     private var combinedModules: Bool {
-        Store.shared.bool(key: "CombinedModules", defaultValue: false)
+        Store.shared.bool(key: "CombinedModules", defaultValue: true)
     }
     
     public var view: MenuBarView = MenuBarView()
@@ -433,6 +458,7 @@ public class MenuBar {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                             s.view.addWidget(w.item)
                             s.view.recalculate(s.sortedWidgets)
+                            s.recalculateWidth()
                         }
                     })
                 } else {
@@ -441,6 +467,7 @@ public class MenuBar {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                             s.recalculateWidth()
                             s.view.recalculate(s.sortedWidgets)
+                            s.recalculateWidth()
                         }
                     })
                 }
@@ -472,31 +499,54 @@ public class MenuBar {
         self.callback?()
     }
     
-    private func setupMenuBarItem(_ state: Bool) {
-        DispatchQueue.main.async(execute: {
+    public var statusBarID: String { self.moduleName }
+    public var hasMenuBarItem: Bool { self.menuBarItem != nil }
+    public var menuBarItemOrigin: (x: CGFloat, screen: NSScreen?)? {
+        guard let window = self.menuBarItem?.button?.window else { return nil }
+        return (window.frame.origin.x, window.screen)
+    }
+    public var menuBarItemFrame: (x: CGFloat, maxX: CGFloat, width: CGFloat, screen: NSScreen?)? {
+        guard let window = self.menuBarItem?.button?.window else { return nil }
+        return (window.frame.origin.x, window.frame.maxX, window.frame.width, window.screen)
+    }
+    
+    public func setupMenuBarItem(_ state: Bool) {
+        let work = {
+            let keepPosition = Store.shared.bool(key: "keep_menubar_positions", defaultValue: false)
             if state && self.active {
                 guard self.menuBarItem == nil else { return }
-                restoreNSStatusItemPosition(id: self.moduleName)
-                self.menuBarItem = NSStatusBar.system.statusItem(withLength: 0)
-                DispatchQueue.main.async(execute: {
-                    self.menuBarItem?.autosaveName = self.moduleName
-                })
-                self.menuBarItem?.isVisible = true
+                if keepPosition {
+                    restoreNSStatusItemPosition(id: self.moduleName)
+                }
+                let item = NSStatusBar.system.statusItem(withLength: 0)
+                self.menuBarItem = item
+                item.isVisible = true
                 
-                self.menuBarItem?.button?.addSubview(self.view)
-                self.menuBarItem?.button?.image = NSImage()
-                self.menuBarItem?.button?.toolTip = "\(localizedString(self.moduleName))"
-                self.menuBarItem?.button?.target = self
-                self.menuBarItem?.button?.action = #selector(self.togglePopup)
-                self.menuBarItem?.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+                item.button?.addSubview(self.view)
+                item.button?.image = NSImage()
+                item.button?.toolTip = "\(localizedString(self.moduleName))"
+                item.button?.target = self
+                item.button?.action = #selector(self.togglePopup)
+                item.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+                item.autosaveName = self.moduleName
                 
                 self.recalculateWidth()
             } else if let item = self.menuBarItem {
-                saveNSStatusItemPosition(id: self.moduleName)
+                if keepPosition {
+                    saveNSStatusItemPosition(id: self.moduleName)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: "NSStatusItem Preferred Position \(self.moduleName)")
+                    Store.shared.remove("NSStatusItem Restore Position \(self.moduleName)")
+                }
                 NSStatusBar.system.removeStatusItem(item)
                 self.menuBarItem = nil
             }
-        })
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
     }
     
     private func recalculateWidth() {
